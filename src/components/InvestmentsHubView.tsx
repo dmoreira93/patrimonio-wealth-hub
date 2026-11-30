@@ -1,15 +1,18 @@
 import React, { useMemo, useState } from "react";
 import {
+  Calendar,
   CloudUpload,
   Coins,
   ExternalLink,
   HandCoins,
+  Info,
   Landmark,
   Layers,
   MinusCircle,
   Plus,
   PlusCircle,
   RefreshCw,
+  Repeat,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -37,15 +40,19 @@ import {
   brl,
   compactBrl,
   formatDate,
+  MONTHS_SHORT,
   pct,
   todayIso,
 } from "../lib/format";
 import {
+  buildUpcomingDividendsSchedule,
   buildWealthPerspective,
   computeStatsFromTrades,
   enrichVariableAssets,
   evaluateFixedIncomeAsset,
   isFixedTypeTaxExempt,
+  simulateDividendSnowball,
+  type EnrichedVariableAsset,
 } from "../lib/finance-engine";
 import {
   Badge,
@@ -63,9 +70,9 @@ import type {
   VariableAssetType,
 } from "../types/wealth";
 
-type InvestSubTab = "overview" | "variable" | "fixed" | "magic";
+type InvestSubTab = "overview" | "variable" | "dividends_map" | "fixed" | "magic";
 
-const PIE_PALETTE = ["#D4AF37", "#10B981", "#38BDF8", "#A855F7", "#F43F5E", "#F59E0B", "#64748B"];
+const PIE_PALETTE = ["#334155", "#10B981", "#0284C7", "#6366F1", "#E11D48", "#D97706", "#64748B"];
 
 export function InvestmentsHubView() {
   const {
@@ -87,6 +94,9 @@ export function InvestmentsHubView() {
   } = useWealth();
 
   const [subTab, setSubTab] = useState<InvestSubTab>("overview");
+  const [dividendYear, setDividendYear] = useState<number>(() => new Date().getFullYear());
+  const [snowballHorizonMonths, setSnowballHorizonMonths] = useState<number>(12);
+  const [snowballOnlyMagic, setSnowballOnlyMagic] = useState<boolean>(true);
 
   // Simulador de Perspectiva
   const [monthlyAporteSim, setMonthlyAporteSim] = useState(4500);
@@ -215,8 +225,9 @@ export function InvestmentsHubView() {
 
     const totalInvested = varInvested + fixedInvested + fundsInvested;
     const totalCurrentNet = varMarket + fixedNetToday + fundsCurrent;
+    const capitalGainNet = totalCurrentNet - totalInvested;
     const totalProfitWithDividends =
-      totalCurrentNet - totalInvested + varDividends + realizedSalesPnl;
+      capitalGainNet + varDividends + realizedSalesPnl;
     const totalReturnPct =
       totalInvested > 0 ? (totalProfitWithDividends / totalInvested) * 100 : 0;
 
@@ -233,10 +244,158 @@ export function InvestmentsHubView() {
       fundsCurrent,
       totalInvested,
       totalCurrentNet,
+      capitalGainNet,
       totalProfitWithDividends,
       totalReturnPct,
     };
   }, [enrichedVariable, state.dividends, tradeStatsMap, evaluatedFixed, state.funds]);
+
+  // 3.1 Demonstrativo Anual de Dividendos/JCP (Mês a Mês: Realizado vs. Expectativa)
+  const annualDividendMatrix = useMemo(() => {
+    const curDate = new Date();
+    const curY = curDate.getFullYear();
+    const curM = curDate.getMonth() + 1; // 1..12
+
+    // Mapa por Ticker -> valores de 1..12 (realizado se já recebido ou mês passado; expectativa se mês futuro/atual sem lançamento)
+    const rowsByTicker = enrichedVariable
+      .filter((a) => a.quantity > 0 || a.dividendsReceived > 0)
+      .map((asset) => {
+        const ticker = asset.ticker.trim().toUpperCase();
+        const monthlyExpected = asset.quantity * asset.lastDividendPerShare;
+
+        const months = Array.from({ length: 12 }, (_, idx) => {
+          const m = idx + 1;
+          const ymPrefix = `${dividendYear}-${String(m).padStart(2, "0")}`;
+          const receivedInMonth = state.dividends
+            .filter(
+              (d) =>
+                d.ticker.trim().toUpperCase() === ticker &&
+                d.payDate.slice(0, 7) === ymPrefix,
+            )
+            .reduce((s, d) => s + (Number(d.amount) || 0), 0);
+
+          const isFutureOrCurrentMonth =
+            dividendYear > curY || (dividendYear === curY && m >= curM);
+
+          const projected =
+            receivedInMonth === 0 && isFutureOrCurrentMonth ? monthlyExpected : 0;
+
+          return {
+            month: m,
+            received: receivedInMonth,
+            projected,
+            effective: receivedInMonth > 0 ? receivedInMonth : projected,
+            isProjected: receivedInMonth === 0 && projected > 0,
+          };
+        });
+
+        const totalReceivedYear = months.reduce((s, x) => s + x.received, 0);
+        const totalExpectedYear = months.reduce((s, x) => s + x.effective, 0);
+
+        return {
+          asset,
+          ticker,
+          months,
+          totalReceivedYear,
+          totalExpectedYear,
+        };
+      });
+
+    const monthlyTotals = Array.from({ length: 12 }, (_, idx) => {
+      const m = idx + 1;
+      const received = rowsByTicker.reduce((s, r) => s + (r.months[idx]?.received ?? 0), 0);
+      const projected = rowsByTicker.reduce((s, r) => s + (r.months[idx]?.projected ?? 0), 0);
+      return {
+        month: m,
+        label: MONTHS_SHORT[idx] || String(m),
+        Recebido: Number(received.toFixed(2)),
+        Expectativa: Number(projected.toFixed(2)),
+        Total: Number((received + projected).toFixed(2)),
+      };
+    });
+
+    const grandTotalReceived = monthlyTotals.reduce((s, m) => s + m.Recebido, 0);
+    const grandTotalExpected = monthlyTotals.reduce((s, m) => s + m.Total, 0);
+
+    return {
+      rowsByTicker,
+      monthlyTotals,
+      grandTotalReceived,
+      grandTotalExpected,
+    };
+  }, [enrichedVariable, state.dividends, dividendYear]);
+
+  // 3.2 Simulador de Reinvestimento Bola de Neve (Meses Posteriores)
+  const snowballSimulation = useMemo(
+    () =>
+      simulateDividendSnowball(
+        enrichedVariable,
+        snowballHorizonMonths,
+        snowballOnlyMagic,
+      ),
+    [enrichedVariable, snowballHorizonMonths, snowballOnlyMagic],
+  );
+
+  // 3.3 Quadro de Próximos Recebimentos & Tickers
+  const upcomingSchedule = useMemo(
+    () => buildUpcomingDividendsSchedule(enrichedVariable, state.dividends),
+    [enrichedVariable, state.dividends],
+  );
+
+  // 3.4 Ação de "Reinvestir os Proventos" nas próprias ações/FIIs que alcançaram o Número Mágico
+  const magicReachedAssets = useMemo(
+    () =>
+      enrichedVariable.filter(
+        (a) =>
+          a.currentPrice > 0 &&
+          ((a.magicNumber > 0 && a.quantity >= a.magicNumber) ||
+            a.estimatedMonthlyPassiveIncome >= a.currentPrice),
+      ),
+    [enrichedVariable],
+  );
+
+  const handleReinvestMagicDividends = async (targetAsset?: EnrichedVariableAsset) => {
+    const list = targetAsset ? [targetAsset] : magicReachedAssets;
+    if (list.length === 0) {
+      toast.info(
+        "Nenhum ativo atingiu ainda o Número Mágico (provento mensal suficiente para comprar 1 nova cota sozinho).",
+      );
+      return;
+    }
+
+    let totalSharesBought = 0;
+    const details: string[] = [];
+
+    for (const asset of list) {
+      const monthlyIncome =
+        asset.estimatedMonthlyPassiveIncome > 0
+          ? asset.estimatedMonthlyPassiveIncome
+          : asset.dividendsReceived;
+      const sharesToBuy =
+        asset.currentPrice > 0 ? Math.max(1, Math.floor(monthlyIncome / asset.currentPrice)) : 0;
+
+      if (sharesToBuy > 0) {
+        await recordTrade({
+          ticker: asset.ticker,
+          assetType: asset.type,
+          side: "buy",
+          quantity: sharesToBuy,
+          price: asset.currentPrice,
+          fees: 0,
+          tradeDate: todayIso(),
+          segment: asset.segment,
+          pvp: asset.pvp,
+          notes: "Reinvestimento automático de proventos (Número Mágico)",
+        });
+        totalSharesBought += sharesToBuy;
+        details.push(`${asset.ticker} (+${sharesToBuy} cota${sharesToBuy > 1 ? "s" : ""})`);
+      }
+    }
+
+    if (totalSharesBought > 0) {
+      toast.success(`Proventos reinvestidos com sucesso: ${details.join(", ")}!`);
+    }
+  };
 
   // 4. Perspectiva Multi-Anos (Simulador de Juros Compostos)
   const perspectiveData = useMemo(
@@ -537,7 +696,7 @@ export function InvestmentsHubView() {
           label="Renda Variável (Ações/FIIs/ETFs)"
           value={brl(globalTotals.varMarket)}
           tone="default"
-          hint={`${state.variableAssets.length} ativos na B3`}
+          hint={`${state.variableAssets.length} ativos · Variação cota: ${globalTotals.capitalGainNet >= 0 ? "+" : ""}${brl(globalTotals.capitalGainNet)}`}
         />
         <StatCard
           label="Renda Fixa & Tesouro (Líquido)"
@@ -555,7 +714,7 @@ export function InvestmentsHubView() {
           label="Resultado Real Total"
           value={brl(globalTotals.totalProfitWithDividends)}
           tone={globalTotals.totalProfitWithDividends >= 0 ? "positive" : "negative"}
-          hint={`Rentabilidade global: ${pct(globalTotals.totalReturnPct)}`}
+          hint={`Cotas (${globalTotals.capitalGainNet >= 0 ? "+" : ""}${brl(globalTotals.capitalGainNet)}) + Proventos (${brl(globalTotals.varDividends)}) · ${pct(globalTotals.totalReturnPct)}`}
         />
       </div>
 
@@ -564,9 +723,10 @@ export function InvestmentsHubView() {
         <div className="flex flex-wrap gap-2">
           {[
             { id: "overview", label: "1. Visão Consolidada & Perspectiva" },
-            { id: "variable", label: "2. Ações, FIIs, Ordens & Proventos (GOOGLEFINANCE)" },
-            { id: "fixed", label: "3. Renda Fixa, Tesouro Direto & Fundos" },
-            { id: "magic", label: "4. Número Mágico & Onde Aportar" },
+            { id: "variable", label: "2. Ações, FIIs, Ordens & Proventos" },
+            { id: "dividends_map", label: "3. Demonstrativo Anual & Calendário de Dividendos" },
+            { id: "magic", label: "4. Número Mágico & Reinvestir Proventos" },
+            { id: "fixed", label: "5. Renda Fixa, Tesouro & Fundos" },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -1455,10 +1615,462 @@ export function InvestmentsHubView() {
       )}
 
       {/* =====================================================================
-          ABA 4: NÚMERO MÁGICO (EFEITO BOLA DE NEVE) & SIMULADOR ONDE APORTAR
+          ABA 3.1: DEMONSTRATIVO ANUAL DE DIVIDENDOS (MÊS A MÊS) & PRÓXIMOS RECEBIMENTOS
+         ===================================================================== */}
+      {subTab === "dividends_map" && (
+        <div className="space-y-6">
+          {/* Card Explicativo: Diferença entre Proventos & Dividendos vs. Resultado Real Total */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex items-start gap-3">
+              <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-800">
+                <Info className="size-5" />
+              </div>
+              <div className="space-y-1.5 text-xs text-slate-600">
+                <h3 className="text-sm font-bold text-slate-900">
+                  Entenda a Diferença: (a) Proventos &amp; Dividendos vs. (b) Resultado Real Total
+                </h3>
+                <p>
+                  <strong>(a) Proventos &amp; Dividendos ({brl(globalTotals.varDividends)}):</strong>{" "}
+                  É exclusivamente o <strong>dinheiro vivo que já caiu na sua conta</strong> (Dividendos, JCP e Rendimentos de FIIs). Ele é sempre positivo e nunca diminui se a bolsa oscilar.
+                </p>
+                <p>
+                  <strong>(b) Resultado Real Total ({brl(globalTotals.totalProfitWithDividends)}):</strong>{" "}
+                  É o seu <strong>Lucro Líquido Global</strong> somando as duas pontas:{" "}
+                  <span className="font-mono font-semibold text-slate-800">
+                    (Patrimônio Atual {brl(globalTotals.totalCurrentNet)} − Custo Aplicado{" "}
+                    {brl(globalTotals.totalInvested)} ={" "}
+                    {globalTotals.capitalGainNet >= 0 ? "+" : ""}
+                    {brl(globalTotals.capitalGainNet)} de variação das cotas) +{" "}
+                    {brl(globalTotals.varDividends)} de Proventos Recebidos
+                  </span>
+                  . Mesmo quando as cotações oscilam levemente abaixo do preço de compra, os seus proventos cobrem a diferença e mantêm sua carteira no lucro positivo!
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* Gráfico de Evolução Mensal (Realizado vs. Expectativa) + Quadro de Próximos Recebimentos */}
+          <div className="grid gap-6 lg:grid-cols-3">
+            <Panel
+              title={`Evolução Mensal de Proventos (${dividendYear})`}
+              subtitle="Comparativo mês a mês entre proventos já recebidos e expectativa projetada pelo valor por cota"
+              className="lg:col-span-2"
+              actions={
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-slate-500">Ano:</span>
+                  <select
+                    value={dividendYear}
+                    onChange={(e) => setDividendYear(Number(e.target.value))}
+                    className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs font-semibold text-slate-900"
+                  >
+                    {[dividendYear - 1, dividendYear, dividendYear + 1].map((y) => (
+                      <option key={y} value={y}>
+                        {y}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              }
+            >
+              <div className="mb-4 grid grid-cols-3 gap-3">
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                  <span className="text-[10px] font-semibold uppercase text-slate-500">
+                    Recebido em {dividendYear}
+                  </span>
+                  <p className="mt-0.5 font-mono text-base font-bold text-emerald-700 tabular-nums">
+                    {brl(annualDividendMatrix.grandTotalReceived)}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                  <span className="text-[10px] font-semibold uppercase text-slate-500">
+                    Expectativa Anual ({dividendYear})
+                  </span>
+                  <p className="mt-0.5 font-mono text-base font-bold text-slate-900 tabular-nums">
+                    {brl(annualDividendMatrix.grandTotalExpected)}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                  <span className="text-[10px] font-semibold uppercase text-slate-500">
+                    Média Mensal Projetada
+                  </span>
+                  <p className="mt-0.5 font-mono text-base font-bold text-sky-700 tabular-nums">
+                    {brl(annualDividendMatrix.grandTotalExpected / 12)}/mês
+                  </p>
+                </div>
+              </div>
+
+              <div className="h-64">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={annualDividendMatrix.monthlyTotals}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                    <XAxis dataKey="label" stroke="#64748b" fontSize={12} />
+                    <YAxis
+                      stroke="#64748b"
+                      fontSize={12}
+                      tickFormatter={(v) => compactBrl(Number(v))}
+                    />
+                    <Tooltip
+                      formatter={(v: number) => brl(v)}
+                      contentStyle={{
+                        backgroundColor: "#ffffff",
+                        borderColor: "#e2e8f0",
+                        borderRadius: 12,
+                      }}
+                    />
+                    <Legend />
+                    <Bar
+                      dataKey="Recebido"
+                      name="Realizado (Recebido)"
+                      stackId="a"
+                      fill="#059669"
+                      radius={[4, 4, 0, 0]}
+                    />
+                    <Bar
+                      dataKey="Expectativa"
+                      name="Expectativa (Cotas × Valor/Cota)"
+                      stackId="a"
+                      fill="#94A3B8"
+                      radius={[4, 4, 0, 0]}
+                    />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </Panel>
+
+            {/* Quadro com as Datas dos Próximos Recebimentos e Tickers */}
+            <Panel
+              title="Agenda dos Próximos Recebimentos"
+              subtitle="Datas previstas com base no dia habitual de pagamento de cada ticker e valor estimado"
+            >
+              {upcomingSchedule.length === 0 ? (
+                <EmptyState
+                  title="Sem ativos com cotas em carteira"
+                  description="Cadastre suas ações/FIIs e proventos para ver a agenda."
+                />
+              ) : (
+                <div className="max-h-[340px] space-y-2.5 overflow-y-auto pr-1">
+                  {upcomingSchedule.map((item) => (
+                    <div
+                      key={item.ticker}
+                      className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-3"
+                    >
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-sm font-bold text-slate-900">
+                            {item.ticker}
+                          </span>
+                          <Badge tone={item.magicReached ? "positive" : "neutral"}>
+                            <Calendar className="size-3" /> Dia {String(item.usualPayDay).padStart(2, "0")}
+                          </Badge>
+                          {item.magicReached && (
+                            <Badge tone="gold">Nº Mágico</Badge>
+                          )}
+                        </div>
+                        <p className="mt-1 text-[11px] text-slate-500">
+                          Próx.: <strong>{formatDate(item.nextExpectedDate)}</strong> ·{" "}
+                          {item.quantity} cotas × {brl(item.divPerShare)}/cota
+                        </p>
+                      </div>
+                      <div className="text-right">
+                        <p className="font-mono text-sm font-bold text-emerald-700 tabular-nums">
+                          {item.expectedAmount > 0 ? `+ ${brl(item.expectedAmount)}` : "A definir"}
+                        </p>
+                        {item.lastPayDate && (
+                          <p className="text-[10px] text-slate-500">
+                            Últ.: {formatDate(item.lastPayDate)}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Panel>
+          </div>
+
+          {/* Quadro Demonstrativo Anual Mês a Mês (Matriz Ativo x 12 Meses) */}
+          <Panel
+            title={`Quadro Demonstrativo Anual de Proventos (${dividendYear}) — Mês a Mês`}
+            subtitle="Valores em verde escuro são proventos já recebidos; valores com tracejado (Est.) são a expectativa baseada no último valor por cota"
+          >
+            {annualDividendMatrix.rowsByTicker.length === 0 ? (
+              <EmptyState title="Nenhum ativo ou dividendo registrado para montar o quadro anual" />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[1060px] text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-left uppercase tracking-wider text-slate-500">
+                      <th className="pb-3 pr-3">Ticker</th>
+                      <th className="pb-3 pr-3 text-right">R$/Cota</th>
+                      {MONTHS_SHORT.map((m) => (
+                        <th key={m} className="pb-3 pr-2 text-right">
+                          {m}
+                        </th>
+                      ))}
+                      <th className="pb-3 pr-2 text-right text-emerald-700">Recebido</th>
+                      <th className="pb-3 text-right text-slate-900">Total Ano</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {annualDividendMatrix.rowsByTicker.map((row) => (
+                      <tr key={row.ticker} className="hover:bg-slate-50">
+                        <td className="py-2.5 pr-3">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono font-bold text-slate-900">
+                              {row.ticker}
+                            </span>
+                            <span className="text-[10px] text-slate-500">
+                              ({row.asset.quantity}c)
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-2.5 pr-3 text-right font-mono text-slate-600 tabular-nums">
+                          {row.asset.lastDividendPerShare > 0
+                            ? brl(row.asset.lastDividendPerShare)
+                            : "—"}
+                        </td>
+                        {row.months.map((cell) => (
+                          <td
+                            key={cell.month}
+                            className={`whitespace-nowrap py-2.5 pr-2 text-right font-mono tabular-nums ${
+                              cell.received > 0
+                                ? "font-bold text-emerald-700"
+                                : cell.isProjected
+                                  ? "text-slate-500 italic"
+                                  : "text-slate-300"
+                            }`}
+                            title={
+                              cell.received > 0
+                                ? `Recebido: ${brl(cell.received)}`
+                                : cell.isProjected
+                                  ? `Expectativa projetada: ${brl(cell.projected)}`
+                                  : "Sem registro"
+                            }
+                          >
+                            {cell.effective > 0 ? brl(cell.effective) : "—"}
+                          </td>
+                        ))}
+                        <td className="whitespace-nowrap py-2.5 pr-2 text-right font-mono font-bold text-emerald-700 tabular-nums">
+                          {brl(row.totalReceivedYear)}
+                        </td>
+                        <td className="whitespace-nowrap py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                          {brl(row.totalExpectedYear)}
+                        </td>
+                      </tr>
+                    ))}
+                    <tr className="border-t-2 border-slate-300 bg-slate-50 font-bold">
+                      <td className="py-3 pr-3 text-slate-900">Total Mensal</td>
+                      <td className="py-3 pr-3 text-right text-slate-500">—</td>
+                      {annualDividendMatrix.monthlyTotals.map((m) => (
+                        <td
+                          key={m.month}
+                          className="whitespace-nowrap py-3 pr-2 text-right font-mono text-slate-900 tabular-nums"
+                        >
+                          {m.Total > 0 ? brl(m.Total) : "—"}
+                        </td>
+                      ))}
+                      <td className="whitespace-nowrap py-3 pr-2 text-right font-mono text-emerald-700 tabular-nums">
+                        {brl(annualDividendMatrix.grandTotalReceived)}
+                      </td>
+                      <td className="whitespace-nowrap py-3 text-right font-mono text-slate-900 tabular-nums">
+                        {brl(annualDividendMatrix.grandTotalExpected)}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Panel>
+        </div>
+      )}
+
+      {/* =====================================================================
+          ABA 4: NÚMERO MÁGICO (EFEITO BOLA DE NEVE), SIMULADOR & REINVESTIR PROVENTOS
          ===================================================================== */}
       {subTab === "magic" && (
         <div className="space-y-6">
+          {/* Painel de Reinvestimento Automático ("Bola de Neve") para Ativos que Alcançaram o Número Mágico */}
+          <Panel
+            title="Efeito Bola de Neve: Reinvestir Proventos & Projeção de Meses Posteriores"
+            subtitle="Simule o crescimento da sua renda mensal reinvestindo os dividendos na própria ação/FII e execute o reinvestimento em 1 clique para os ativos que atingiram o Número Mágico"
+            actions={
+              <button
+                onClick={() => handleReinvestMagicDividends()}
+                className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-700"
+              >
+                <Repeat className="size-4" />
+                Reinvestir Proventos (Ativos c/ Nº Mágico: {magicReachedAssets.length})
+              </button>
+            }
+          >
+            <div className="grid gap-6 lg:grid-cols-[360px_1fr]">
+              <div className="space-y-4">
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700">
+                      Horizonte de Simulação (Meses Posteriores)
+                    </label>
+                    <select
+                      value={snowballHorizonMonths}
+                      onChange={(e) => setSnowballHorizonMonths(Number(e.target.value))}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs text-slate-900"
+                    >
+                      <option value={6}>Próximos 6 meses</option>
+                      <option value={12}>Próximos 12 meses (1 ano)</option>
+                      <option value={24}>Próximos 24 meses (2 anos)</option>
+                      <option value={36}>Próximos 36 meses (3 anos)</option>
+                      <option value={60}>Próximos 60 meses (5 anos)</option>
+                    </select>
+                  </div>
+
+                  <label className="flex items-center gap-2 text-xs text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={snowballOnlyMagic}
+                      onChange={(e) => setSnowballOnlyMagic(e.target.checked)}
+                      className="size-4 rounded border-slate-300"
+                    />
+                    Reinvestir apenas nos ativos que já atingiram o Número Mágico
+                  </label>
+                </div>
+
+                {/* Lista rápida de ativos que já alcançaram o Número Mágico */}
+                <div className="space-y-2">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    Ativos prontos para Reinvestir ({magicReachedAssets.length})
+                  </p>
+                  {magicReachedAssets.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-3 text-xs text-slate-500">
+                      Assim que um ativo atingir o Número Mágico (ou você informar o valor por cota suficiente), ele aparecerá aqui para reinvestimento em 1 clique.
+                    </div>
+                  ) : (
+                    magicReachedAssets.map((asset) => {
+                      const canBuy =
+                        asset.currentPrice > 0
+                          ? Math.max(
+                              1,
+                              Math.floor(asset.estimatedMonthlyPassiveIncome / asset.currentPrice),
+                            )
+                          : 1;
+                      return (
+                        <div
+                          key={asset.id}
+                          className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50/60 p-3"
+                        >
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono font-bold text-slate-900">
+                                {asset.ticker}
+                              </span>
+                              <Badge tone="positive">+{canBuy} cota/mês grátis</Badge>
+                            </div>
+                            <p className="mt-0.5 text-[11px] text-slate-600">
+                              Gera {brl(asset.estimatedMonthlyPassiveIncome)}/mês · Cota{" "}
+                              {brl(asset.currentPrice)}
+                            </p>
+                          </div>
+                          <button
+                            onClick={() => handleReinvestMagicDividends(asset)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+                          >
+                            <Repeat className="size-3.5" />
+                            Reinvestir +{canBuy}
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              {/* Gráfico de Crescimento da Renda Passiva com Reinvestimento */}
+              <div>
+                <div className="h-64">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <AreaChart data={snowballSimulation.timeline}>
+                      <defs>
+                        <linearGradient id="gradSnowball" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="0%" stopColor="#059669" stopOpacity={0.35} />
+                          <stop offset="100%" stopColor="#059669" stopOpacity={0} />
+                        </linearGradient>
+                      </defs>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                      <XAxis dataKey="monthLabel" stroke="#64748b" fontSize={11} />
+                      <YAxis
+                        stroke="#64748b"
+                        fontSize={11}
+                        tickFormatter={(v) => brl(Number(v))}
+                      />
+                      <Tooltip
+                        formatter={(v: number) => brl(v)}
+                        contentStyle={{
+                          backgroundColor: "#ffffff",
+                          borderColor: "#e2e8f0",
+                          borderRadius: 12,
+                        }}
+                      />
+                      <Legend />
+                      <Area
+                        type="monotone"
+                        dataKey="incomeWithoutReinvest"
+                        name="Sem Reinvestir (Estático)"
+                        stroke="#64748B"
+                        strokeDasharray="4 4"
+                        fill="transparent"
+                      />
+                      <Area
+                        type="monotone"
+                        dataKey="incomeWithSnowball"
+                        name="Reinvestindo Proventos (Bola de Neve)"
+                        stroke="#059669"
+                        strokeWidth={2.5}
+                        fill="url(#gradSnowball)"
+                      />
+                    </AreaChart>
+                  </ResponsiveContainer>
+                </div>
+
+                {snowballSimulation.timeline.length > 0 && (
+                  <div className="mt-3 grid grid-cols-3 gap-3">
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+                      <span className="text-[10px] uppercase text-slate-500">
+                        Renda Mensal Hoje
+                      </span>
+                      <p className="font-mono text-sm font-bold text-slate-800 tabular-nums">
+                        {brl(snowballSimulation.timeline[0]?.incomeWithoutReinvest)}/mês
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+                      <span className="text-[10px] uppercase text-slate-500">
+                        Renda no Mês {snowballHorizonMonths} (Bola de Neve)
+                      </span>
+                      <p className="font-mono text-sm font-bold text-emerald-700 tabular-nums">
+                        {brl(
+                          snowballSimulation.timeline[snowballSimulation.timeline.length - 1]
+                            ?.incomeWithSnowball,
+                        )}
+                        /mês
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+                      <span className="text-[10px] uppercase text-slate-500">
+                        Novas Cotas Compradas c/ Dividendos
+                      </span>
+                      <p className="font-mono text-sm font-bold text-sky-700 tabular-nums">
+                        +
+                        {
+                          snowballSimulation.timeline[snowballSimulation.timeline.length - 1]
+                            ?.extraSharesAcquired
+                        }{" "}
+                        cotas grátis
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </Panel>
+
           <div className="grid gap-6 lg:grid-cols-[380px_1fr]">
             <Panel
               title="Simulador Inteligente: Onde Aportar?"
@@ -1516,88 +2128,115 @@ export function InvestmentsHubView() {
 
             <Panel
               title="Ranking de Ativos & Número Mágico (Bola de Neve)"
-              subtitle="Quantas cotas são necessárias para que os próprios dividendos mensais comprem uma nova cota sozinhos"
+              subtitle="Edite o valor do Último Dividendo/Cota diretamente na tabela para atualizar instantaneamente o Número Mágico e as projeções futuras"
             >
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[780px] text-sm">
+                <table className="w-full min-w-[860px] text-sm">
                   <thead>
                     <tr className="border-b border-slate-200 text-left text-[11px] uppercase tracking-wider text-slate-500">
                       <th className="pb-2.5 pr-3">Ativo</th>
                       <th className="pb-2.5 pr-3">Nota</th>
-                      <th className="pb-2.5 pr-3 text-right">P/VP</th>
+                      <th className="pb-2.5 pr-3 text-right">R$ / Cota (Div.)</th>
                       <th className="pb-2.5 pr-3 text-right">DY Mês</th>
-                      <th className="pb-2.5 pr-3 text-right">YoC Mês</th>
                       <th className="pb-2.5 pr-3">Progresso Número Mágico</th>
-                      <th className="pb-2.5 text-right">Custo p/ Atingir</th>
+                      <th className="pb-2.5 pr-3 text-right">Custo p/ Atingir</th>
+                      <th className="pb-2.5 text-right">Ação Bola de Neve</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
                     {[...enrichedVariable]
                       .sort((a, b) => b.buyScore - a.buyScore)
-                      .map((r) => (
-                        <tr key={r.id} className="hover:bg-slate-50">
-                          <td className="py-3 pr-3">
-                            <p className="font-mono font-bold text-slate-900">{r.ticker}</p>
-                            <p className="text-[11px] text-slate-500">
-                              {r.quantity} cotas · {brl(r.currentPrice)}
-                            </p>
-                          </td>
-                          <td className="py-3 pr-3">
-                            <Badge
-                              tone={
-                                r.buyScore >= 70
-                                  ? "positive"
-                                  : r.buyScore >= 45
-                                    ? "gold"
-                                    : "neutral"
-                              }
-                            >
-                              {r.buyScore}/100
-                            </Badge>
-                          </td>
-                          <td
-                            className={`py-3 pr-3 text-right font-mono tabular-nums ${
-                              r.pvp && r.pvp < 1
-                                ? "text-emerald-700 font-semibold"
-                                : "text-slate-700"
-                            }`}
-                          >
-                            {r.pvp ? r.pvp.toFixed(2) : "—"}
-                          </td>
-                          <td className="py-3 pr-3 text-right font-mono text-slate-800 tabular-nums">
-                            {r.monthlyDyPct > 0 ? pct(r.monthlyDyPct, 2) : "—"}
-                          </td>
-                          <td className="py-3 pr-3 text-right font-mono text-slate-800 tabular-nums">
-                            {r.yocPct > 0 ? pct(r.yocPct, 2) : "—"}
-                          </td>
-                          <td className="py-3 pr-3">
-                            {r.magicNumber > 0 ? (
-                              <div className="w-44">
-                                <div className="mb-1 flex justify-between font-mono text-xs">
-                                  <span>
-                                    {r.quantity}/{r.magicNumber} cotas
-                                  </span>
-                                  <span className="text-slate-500">
-                                    {r.magicMissingShares === 0
-                                      ? "Atingido!"
-                                      : `faltam ${r.magicMissingShares}`}
-                                  </span>
+                      .map((r) => {
+                        const isMagic = r.magicNumber > 0 && r.quantity >= r.magicNumber;
+                        return (
+                          <tr key={r.id} className="hover:bg-slate-50">
+                            <td className="py-3 pr-3">
+                              <p className="font-mono font-bold text-slate-900">{r.ticker}</p>
+                              <p className="text-[11px] text-slate-500">
+                                {r.quantity} cotas · {brl(r.currentPrice)}
+                              </p>
+                            </td>
+                            <td className="py-3 pr-3">
+                              <Badge
+                                tone={
+                                  r.buyScore >= 70
+                                    ? "positive"
+                                    : r.buyScore >= 45
+                                      ? "gold"
+                                      : "neutral"
+                                }
+                              >
+                                {r.buyScore}/100
+                              </Badge>
+                            </td>
+                            <td className="py-3 pr-3 text-right">
+                              <input
+                                type="number"
+                                step="0.01"
+                                min="0"
+                                value={r.lastDividendPerShare || ""}
+                                placeholder="0,00"
+                                onChange={(e) => {
+                                  const val = Number(e.target.value);
+                                  const rawAsset = state.variableAssets.find((a) => a.id === r.id);
+                                  if (rawAsset && Number.isFinite(val)) {
+                                    upsertVariableAsset({
+                                      ...rawAsset,
+                                      lastDividendPerShare: val,
+                                    });
+                                  }
+                                }}
+                                className="w-24 rounded-lg border border-slate-300 bg-white px-2 py-1 text-right font-mono text-xs text-slate-900"
+                                title="Informe ou atualize o valor pago por cota para recalcular as projeções"
+                              />
+                            </td>
+                            <td className="py-3 pr-3 text-right font-mono text-slate-800 tabular-nums">
+                              {r.monthlyDyPct > 0 ? pct(r.monthlyDyPct, 2) : "—"}
+                            </td>
+                            <td className="py-3 pr-3">
+                              {r.magicNumber > 0 ? (
+                                <div className="w-44">
+                                  <div className="mb-1 flex justify-between font-mono text-xs">
+                                    <span>
+                                      {r.quantity}/{r.magicNumber} cotas
+                                    </span>
+                                    <span className="text-slate-500">
+                                      {r.magicMissingShares === 0
+                                        ? "Atingido!"
+                                        : `faltam ${r.magicMissingShares}`}
+                                    </span>
+                                  </div>
+                                  <ProgressBar
+                                    pct={r.magicProgressPct}
+                                    tone={r.magicMissingShares === 0 ? "positive" : "gold"}
+                                    height="h-1.5"
+                                  />
                                 </div>
-                                <ProgressBar
-                                  pct={r.magicProgressPct}
-                                  tone={r.magicMissingShares === 0 ? "positive" : "gold"}
-                                  height="h-1.5"
-                                />
-                              </div>
-                            ) : (
-                              <span className="text-xs text-slate-500">Sem dividendo mensal</span>
-                            )}
-                          </td>
-                          <td className="py-3 text-right font-mono text-xs text-slate-700 tabular-nums">
-                            {r.magicMissingCost > 0 ? brl(r.magicMissingCost) : "Conquistado"}
-                          </td>
-                        </tr>
-                      ))}
+                              ) : (
+                                <span className="text-xs text-slate-500">
+                                  Informe R$/cota ao lado
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-3 pr-3 text-right font-mono text-xs text-slate-700 tabular-nums">
+                              {r.magicMissingCost > 0 ? brl(r.magicMissingCost) : "Conquistado"}
+                            </td>
+                            <td className="py-3 text-right">
+                              {isMagic ? (
+                                <button
+                                  onClick={() => handleReinvestMagicDividends(r)}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
+                                >
+                                  <Repeat className="size-3" />
+                                  Reinvestir
+                                </button>
+                              ) : (
+                                <span className="text-[11px] text-slate-400">Em acumulação</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                   </tbody>
                 </table>
               </div>

@@ -336,9 +336,14 @@ export function enrichVariableAssets(
   dividends: AssetDividend[],
 ): EnrichedVariableAsset[] {
   const divByTicker = new Map<string, number>();
-  for (const d of dividends) {
+  const latestDivByTicker = new Map<string, AssetDividend>();
+
+  // Sort dividends chronologically so the latest dividend per ticker is known
+  const sortedDivs = [...dividends].sort((a, b) => a.payDate.localeCompare(b.payDate));
+  for (const d of sortedDivs) {
     const k = d.ticker.trim().toUpperCase();
     divByTicker.set(k, (divByTicker.get(k) ?? 0) + (Number(d.amount) || 0));
+    latestDivByTicker.set(k, d);
   }
 
   const prelim = assets.map((a) => {
@@ -354,7 +359,17 @@ export function enrichVariableAssets(
     const totalReturn = capitalGain + dividendsReceived;
     const totalReturnPct = investedTotal > 0 ? (totalReturn / investedTotal) * 100 : 0;
 
-    const lastDiv = Number(a.lastDividendPerShare) || 0;
+    // Infer lastDividendPerShare from latest dividend if not explicitly set on the asset
+    let lastDiv = Number(a.lastDividendPerShare) || 0;
+    const latestDiv = latestDivByTicker.get(ticker);
+    if (lastDiv <= 0 && latestDiv) {
+      if (latestDiv.perShare && latestDiv.perShare > 0) {
+        lastDiv = Number(latestDiv.perShare);
+      } else if (qty > 0 && latestDiv.amount > 0) {
+        lastDiv = Number((latestDiv.amount / qty).toFixed(4));
+      }
+    }
+
     const monthlyDyPct = price > 0 && lastDiv > 0 ? (lastDiv / price) * 100 : 0;
     const yocPct = avg > 0 && lastDiv > 0 ? (lastDiv / avg) * 100 : 0;
 
@@ -367,6 +382,7 @@ export function enrichVariableAssets(
 
     return {
       ...a,
+      lastDividendPerShare: lastDiv,
       investedTotal,
       marketValue,
       capitalGain,
@@ -396,6 +412,175 @@ export function enrichVariableAssets(
 
   return prelim;
 }
+
+export interface SnowballMonthPoint {
+  monthOffset: number;
+  monthLabel: string;
+  incomeWithoutReinvest: number;
+  incomeWithSnowball: number;
+  extraSharesAcquired: number;
+}
+
+/**
+ * Simula a expectativa de recebimento de proventos para os próximos `horizonMonths` meses,
+ * comparando o cenário estático vs. o cenário Bola de Neve (reinvestindo automaticamente os
+ * proventos na própria ação/FII sempre que o saldo acumulado de dividendos compra >= 1 cota).
+ */
+export function simulateDividendSnowball(
+  enrichedAssets: EnrichedVariableAsset[],
+  horizonMonths = 12,
+  onlyMagicReached = false,
+): {
+  timeline: SnowballMonthPoint[];
+  perTickerSnowball: {
+    ticker: string;
+    initialShares: number;
+    finalShares: number;
+    newSharesFromDividends: number;
+    initialMonthlyIncome: number;
+    finalMonthlyIncome: number;
+    magicReached: boolean;
+  }[];
+} {
+  const active = enrichedAssets.filter(
+    (a) => a.quantity > 0 && a.currentPrice > 0 && a.lastDividendPerShare > 0,
+  );
+
+  const baseMonthlyIncome = active.reduce(
+    (s, a) => s + a.quantity * a.lastDividendPerShare,
+    0,
+  );
+
+  // Track running shares and leftover dividend cash per ticker
+  const stateByTicker = active.map((a) => ({
+    ticker: a.ticker,
+    price: a.currentPrice,
+    divPerShare: a.lastDividendPerShare,
+    magicReached: a.magicNumber > 0 && a.quantity >= a.magicNumber,
+    initialShares: a.quantity,
+    shares: a.quantity,
+    cashBucket: 0,
+  }));
+
+  const startYm = todayIso().slice(0, 7);
+  const timeline: SnowballMonthPoint[] = [];
+
+  for (let m = 1; m <= horizonMonths; m++) {
+    const ym = addMonthsIso(startYm, m - 1);
+    let monthIncomeSnowball = 0;
+    let totalExtraShares = 0;
+
+    for (const st of stateByTicker) {
+      const divGenerated = st.shares * st.divPerShare;
+      monthIncomeSnowball += divGenerated;
+
+      const canReinvest = onlyMagicReached ? st.magicReached : true;
+      if (canReinvest && st.price > 0) {
+        st.cashBucket += divGenerated;
+        const newShares = Math.floor(st.cashBucket / st.price);
+        if (newShares > 0) {
+          st.shares += newShares;
+          st.cashBucket -= newShares * st.price;
+        }
+      }
+      totalExtraShares += st.shares - st.initialShares;
+    }
+
+    const [y, mm] = ym.split("-");
+    timeline.push({
+      monthOffset: m,
+      monthLabel: `${mm}/${y?.slice(2)}`,
+      incomeWithoutReinvest: Number(baseMonthlyIncome.toFixed(2)),
+      incomeWithSnowball: Number(monthIncomeSnowball.toFixed(2)),
+      extraSharesAcquired: totalExtraShares,
+    });
+  }
+
+  const perTickerSnowball = stateByTicker.map((st) => ({
+    ticker: st.ticker,
+    initialShares: st.initialShares,
+    finalShares: st.shares,
+    newSharesFromDividends: st.shares - st.initialShares,
+    initialMonthlyIncome: st.initialShares * st.divPerShare,
+    finalMonthlyIncome: st.shares * st.divPerShare,
+    magicReached: st.magicReached,
+  }));
+
+  return { timeline, perTickerSnowball };
+}
+
+export interface UpcomingDividendScheduleItem {
+  ticker: string;
+  assetType: string;
+  usualPayDay: number;
+  nextExpectedDate: string; // YYYY-MM-DD
+  lastPayDate: string | null;
+  divPerShare: number;
+  quantity: number;
+  expectedAmount: number;
+  magicReached: boolean;
+  sharesReinvestableNow: number;
+}
+
+/**
+ * Monta o calendário/quadro com as datas dos próximos recebimentos e tickers,
+ * inferindo o dia habitual de pagamento a partir do histórico de proventos lançados.
+ */
+export function buildUpcomingDividendsSchedule(
+  enrichedAssets: EnrichedVariableAsset[],
+  dividends: AssetDividend[],
+): UpcomingDividendScheduleItem[] {
+  const today = todayIso();
+  const [curY, curM, curD] = today.split("-").map(Number);
+  const currentYm = today.slice(0, 7);
+  const nextYm = addMonthsIso(currentYm, 1);
+
+  const sortedDivs = [...dividends].sort((a, b) => b.payDate.localeCompare(a.payDate));
+
+  return enrichedAssets
+    .filter((a) => a.quantity > 0)
+    .map((asset) => {
+      const t = asset.ticker.trim().toUpperCase();
+      const history = sortedDivs.filter((d) => d.ticker.trim().toUpperCase() === t);
+      const latest = history[0] ?? null;
+
+      let usualDay = 15;
+      if (latest && latest.payDate) {
+        const parts = latest.payDate.slice(0, 10).split("-").map(Number);
+        if (parts[2] && parts[2] >= 1 && parts[2] <= 31) {
+          usualDay = parts[2];
+        }
+      }
+
+      const targetYm = (curD || 1) <= usualDay ? currentYm : nextYm;
+      const [ty, tm] = targetYm.split("-").map(Number);
+      const maxDayInMonth = new Date(ty || curY || 2026, tm || curM || 1, 0).getDate();
+      const clampedDay = String(Math.min(usualDay, maxDayInMonth)).padStart(2, "0");
+      const nextExpectedDate = `${targetYm}-${clampedDay}`;
+
+      const expectedAmount = asset.quantity * asset.lastDividendPerShare;
+      const magicReached = asset.magicNumber > 0 && asset.quantity >= asset.magicNumber;
+      const sharesReinvestableNow =
+        asset.currentPrice > 0 && expectedAmount >= asset.currentPrice
+          ? Math.floor(expectedAmount / asset.currentPrice)
+          : 0;
+
+      return {
+        ticker: t,
+        assetType: asset.type,
+        usualPayDay: usualDay,
+        nextExpectedDate,
+        lastPayDate: latest?.payDate ?? null,
+        divPerShare: asset.lastDividendPerShare,
+        quantity: asset.quantity,
+        expectedAmount,
+        magicReached,
+        sharesReinvestableNow,
+      };
+    })
+    .sort((a, b) => a.nextExpectedDate.localeCompare(b.nextExpectedDate));
+}
+
 
 /* ============================================================================
  * 4. RENDA FIXA & TESOURO DIRETO (CURVA + TABELA REGRESSIVA DE IR)
