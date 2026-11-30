@@ -28,6 +28,7 @@ import {
   pullWealthStateFromSupabase,
   syncWealthStateToSupabase,
 } from "../lib/supabase-sync";
+import { lookupOfficialDividendsPerShare } from "../lib/b3-dividends";
 
 const STORAGE_KEY = "patrimonio_wealth_hub_state_v2_clean";
 
@@ -55,7 +56,7 @@ interface WealthContextValue {
   removeCardPurchase: (id: string) => void;
   payCardInvoiceMonth: (cardId: string, monthYm: string, accountId?: string) => void;
 
-  // Variable Assets, Trades & Dividends + Google Sheets
+  // Variable Assets, Trades & Dividends + Google Sheets + B3 Web Lookup
   upsertVariableAsset: (asset: Omit<VariableAsset, "id" | "lastUpdated"> & { id?: string }) => void;
   removeVariableAsset: (id: string) => void;
   recordTrade: (
@@ -66,6 +67,7 @@ interface WealthContextValue {
   removeDividend: (id: string) => void;
   syncWithGoogleSheet: () => Promise<void>;
   pushAllTickersToGoogleSheet: () => Promise<void>;
+  fetchDividendsPerShareFromWeb: (specificTicker?: string) => Promise<void>;
 
   // Fixed Income & Funds
   upsertFixedIncome: (asset: Omit<FixedIncomeAsset, "id"> & { id?: string }) => void;
@@ -459,15 +461,12 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     setState((prev) => {
       const nextAssets = prev.variableAssets.map((a) => {
         if (a.ticker.toUpperCase() !== ticker) return a;
+        // Apenas atualiza o valor oficial por cota se o usuário informou explicitamente o valor por cota
         const perShare =
-          div.perShare && div.perShare > 0
-            ? div.perShare
-            : a.quantity > 0
-              ? Number((div.amount / a.quantity).toFixed(4))
-              : a.lastDividendPerShare;
+          div.perShare && div.perShare > 0 ? div.perShare : a.lastDividendPerShare;
         return {
           ...a,
-          lastDividendPerShare: perShare || a.lastDividendPerShare,
+          lastDividendPerShare: perShare,
         };
       });
 
@@ -497,6 +496,53 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       ...prev,
       dividends: prev.dividends.filter((d) => d.id !== id),
     }));
+  };
+
+  const fetchDividendsPerShareFromWeb = async (specificTicker?: string) => {
+    const targetTickers = specificTicker
+      ? [specificTicker.trim().toUpperCase()]
+      : state.variableAssets.map((a) => a.ticker.trim().toUpperCase());
+
+    if (targetTickers.length === 0) {
+      toast.info("Cadastre seus ativos primeiro para buscar os dividendos por cota.");
+      return;
+    }
+
+    setIsSyncingSheet(true);
+    try {
+      const map = await lookupOfficialDividendsPerShare(targetTickers);
+      if (map.size === 0) {
+        toast.warning(
+          "Não foi possível localizar dividendos por cota automaticamente. Você pode preencher manualmente no campo R$/Cota.",
+        );
+        return;
+      }
+
+      const today = todayIso();
+      setState((prev) => ({
+        ...prev,
+        variableAssets: prev.variableAssets.map((asset) => {
+          const k = asset.ticker.trim().toUpperCase();
+          const found = map.get(k);
+          if (!found) return asset;
+          return {
+            ...asset,
+            lastDividendPerShare: found.lastDividendPerShare,
+            currentPrice:
+              found.marketPrice && found.marketPrice > 0 && asset.currentPrice <= 0
+                ? found.marketPrice
+                : asset.currentPrice,
+            lastUpdated: today,
+          };
+        }),
+      }));
+
+      toast.success(
+        `Dividendos oficiais por cota atualizados da B3/Internet para ${map.size} ativo(s)!`,
+      );
+    } finally {
+      setIsSyncingSheet(false);
+    }
   };
 
   const syncWithGoogleSheet = async () => {
@@ -1065,6 +1111,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
         removeDividend,
         syncWithGoogleSheet,
         pushAllTickersToGoogleSheet,
+        fetchDividendsPerShareFromWeb,
         upsertFixedIncome,
         removeFixedIncome,
         addFixedCoupon,

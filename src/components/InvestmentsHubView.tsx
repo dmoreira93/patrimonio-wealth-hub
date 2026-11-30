@@ -4,6 +4,7 @@ import {
   CloudUpload,
   Coins,
   ExternalLink,
+  Globe,
   HandCoins,
   Info,
   Landmark,
@@ -89,6 +90,7 @@ export function InvestmentsHubView() {
     removeDividend,
     syncWithGoogleSheet,
     pushAllTickersToGoogleSheet,
+    fetchDividendsPerShareFromWeb,
     upsertFixedIncome,
     removeFixedIncome,
     upsertFund,
@@ -984,13 +986,21 @@ export function InvestmentsHubView() {
         <div className="space-y-6">
           <Panel
             title="Posições de Renda Variável (Ações, FIIs, ETFs)"
-            subtitle="Preço médio ponderado, cotação atualizada via GOOGLEFINANCE, proventos acumulados e rentabilidade real (Valorização + Dividendos)"
+            subtitle="Busque o dividendo por cota oficial na internet (sem depender de divisão pela quantidade atual) ou preencha no campo R$/Cota para projetar os próximos meses"
             actions={
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={() => fetchDividendsPerShareFromWeb()}
+                  disabled={isSyncingSheet}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  <Globe className={`size-3.5 ${isSyncingSheet ? "animate-spin" : ""}`} />
+                  Buscar Dividendos/Cota (Internet B3)
+                </button>
                 <button
                   onClick={pushAllTickersToGoogleSheet}
                   disabled={isSyncingSheet}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-700 hover:border-amber-400/50 hover:text-slate-700"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100"
                 >
                   <CloudUpload className="size-3.5" />
                   Enviar Carteira p/ Planilha
@@ -1005,7 +1015,7 @@ export function InvestmentsHubView() {
               />
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[980px] text-sm">
+                <table className="w-full min-w-[1080px] text-sm">
                   <thead>
                     <tr className="border-b border-slate-200 text-left text-[11px] uppercase tracking-wider text-slate-500">
                       <th className="pb-3 pr-3">Ativo / Segmento</th>
@@ -1013,6 +1023,7 @@ export function InvestmentsHubView() {
                       <th className="pb-3 pr-3 text-right">Preço Médio</th>
                       <th className="pb-3 pr-3 text-right">Cotação Hoje</th>
                       <th className="pb-3 pr-3 text-right">Saldo Total</th>
+                      <th className="pb-3 pr-3 text-right">Div. R$/Cota (Próx. Mês)</th>
                       <th className="pb-3 pr-3 text-right">Proventos Recebidos</th>
                       <th className="pb-3 pr-3 text-right">Rentabilidade Real</th>
                       <th className="pb-3 text-center">Ações Rápidas</th>
@@ -1065,6 +1076,45 @@ export function InvestmentsHubView() {
                           </td>
                           <td className="py-3.5 pr-3 text-right font-mono font-bold text-slate-800 tabular-nums">
                             {brl(inv.marketValue)}
+                          </td>
+                          <td className="py-3.5 pr-3 text-right">
+                            <div className="inline-flex flex-col items-end">
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  min="0"
+                                  placeholder="0,00"
+                                  value={inv.lastDividendPerShare || ""}
+                                  onChange={(e) => {
+                                    const val = Number(e.target.value);
+                                    const rawAsset = state.variableAssets.find(
+                                      (a) => a.id === inv.id,
+                                    );
+                                    if (rawAsset && Number.isFinite(val)) {
+                                      upsertVariableAsset({
+                                        ...rawAsset,
+                                        lastDividendPerShare: val,
+                                      });
+                                    }
+                                  }}
+                                  className="w-20 rounded-lg border border-slate-300 bg-white px-2 py-1 text-right font-mono text-xs font-semibold text-slate-900 focus:border-slate-900 focus:outline-none"
+                                  title="Valor a receber por cota (para cálculo dos próximos meses)"
+                                />
+                                <button
+                                  onClick={() => fetchDividendsPerShareFromWeb(inv.ticker)}
+                                  title={`Buscar dividendo por cota de ${inv.ticker} na internet`}
+                                  className="rounded-lg border border-slate-200 bg-slate-50 p-1.5 text-slate-600 hover:bg-emerald-50 hover:text-emerald-700"
+                                >
+                                  <Globe className="size-3.5" />
+                                </button>
+                              </div>
+                              {inv.estimatedMonthlyPassiveIncome > 0 && (
+                                <span className="mt-0.5 font-mono text-[10px] text-emerald-700 tabular-nums">
+                                  Próx: {brl(inv.estimatedMonthlyPassiveIncome)}/mês
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="py-3.5 pr-3 text-right font-mono text-emerald-700 tabular-nums">
                             {inv.dividendsReceived > 0 ? `+ ${brl(inv.dividendsReceived)}` : "—"}
@@ -1907,7 +1957,17 @@ export function InvestmentsHubView() {
           {/* Quadro Demonstrativo Anual Mês a Mês (Matriz Ativo x 12 Meses) */}
           <Panel
             title={`Quadro Demonstrativo Anual de Proventos (${dividendYear}) — Mês a Mês`}
-            subtitle="Valores em verde escuro são proventos já recebidos; valores com tracejado (Est.) são a expectativa baseada no último valor por cota"
+            subtitle="Valores em verde escuro são proventos já recebidos; valores em itálico são a expectativa para os próximos meses (Qtd Atual × R$/Cota). Você pode buscar o R$/Cota na internet ou digitar diretamente na coluna R$/Cota."
+            actions={
+              <button
+                onClick={() => fetchDividendsPerShareFromWeb()}
+                disabled={isSyncingSheet}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-700 disabled:opacity-50"
+              >
+                <Globe className={`size-3.5 ${isSyncingSheet ? "animate-spin" : ""}`} />
+                Buscar Dividendos/Cota na Internet (B3)
+              </button>
+            }
           >
             {annualDividendMatrix.rowsByTicker.length === 0 ? (
               <EmptyState title="Nenhum ativo ou dividendo registrado para montar o quadro anual" />
@@ -1917,7 +1977,7 @@ export function InvestmentsHubView() {
                   <thead>
                     <tr className="border-b border-slate-200 text-left uppercase tracking-wider text-slate-500">
                       <th className="pb-3 pr-3">Ticker</th>
-                      <th className="pb-3 pr-3 text-right">R$/Cota</th>
+                      <th className="pb-3 pr-3 text-right">R$/Cota (Editável)</th>
                       {MONTHS_SHORT.map((m) => (
                         <th key={m} className="pb-3 pr-2 text-right">
                           {m}
@@ -1940,10 +2000,37 @@ export function InvestmentsHubView() {
                             </span>
                           </div>
                         </td>
-                        <td className="py-2.5 pr-3 text-right font-mono text-slate-600 tabular-nums">
-                          {row.asset.lastDividendPerShare > 0
-                            ? brl(row.asset.lastDividendPerShare)
-                            : "—"}
+                        <td className="py-2.5 pr-3 text-right">
+                          <div className="inline-flex items-center gap-1">
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              placeholder="0,00"
+                              value={row.asset.lastDividendPerShare || ""}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                const rawAsset = state.variableAssets.find(
+                                  (a) => a.id === row.asset.id,
+                                );
+                                if (rawAsset && Number.isFinite(val)) {
+                                  upsertVariableAsset({
+                                    ...rawAsset,
+                                    lastDividendPerShare: val,
+                                  });
+                                }
+                              }}
+                              className="w-16 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-right font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                              title="Digite o valor a receber por cota ou clique no globo ao lado para buscar na internet"
+                            />
+                            <button
+                              onClick={() => fetchDividendsPerShareFromWeb(row.ticker)}
+                              title={`Buscar dividendo por cota de ${row.ticker} na internet`}
+                              className="rounded border border-slate-200 bg-slate-50 p-1 text-slate-500 hover:bg-emerald-50 hover:text-emerald-700"
+                            >
+                              <Globe className="size-3" />
+                            </button>
+                          </div>
                         </td>
                         {row.months.map((cell) => (
                           <td

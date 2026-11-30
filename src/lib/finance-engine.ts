@@ -359,15 +359,13 @@ export function enrichVariableAssets(
     const totalReturn = capitalGain + dividendsReceived;
     const totalReturnPct = investedTotal > 0 ? (totalReturn / investedTotal) * 100 : 0;
 
-    // Infer lastDividendPerShare from latest dividend if not explicitly set on the asset
+    // Usa apenas o valor oficial por cota definido no ativo (buscado na internet ou preenchido pelo usuário)
+    // ou um valor por cota explícito informado no provento — sem dividir valor recebido pela quantidade atual
+    // de cotas (pois podem ter ocorrido compras/vendas de cotas entre a Data-Com e hoje).
     let lastDiv = Number(a.lastDividendPerShare) || 0;
     const latestDiv = latestDivByTicker.get(ticker);
-    if (lastDiv <= 0 && latestDiv) {
-      if (latestDiv.perShare && latestDiv.perShare > 0) {
-        lastDiv = Number(latestDiv.perShare);
-      } else if (qty > 0 && latestDiv.amount > 0) {
-        lastDiv = Number((latestDiv.amount / qty).toFixed(4));
-      }
+    if (lastDiv <= 0 && latestDiv && latestDiv.perShare && latestDiv.perShare > 0) {
+      lastDiv = Number(latestDiv.perShare);
     }
 
     const monthlyDyPct = price > 0 && lastDiv > 0 ? (lastDiv / price) * 100 : 0;
