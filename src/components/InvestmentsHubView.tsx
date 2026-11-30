@@ -42,6 +42,7 @@ import {
   compactBrl,
   formatDate,
   MONTHS_SHORT,
+  parseFlexibleNumber,
   pct,
   todayIso,
 } from "../lib/format";
@@ -516,10 +517,10 @@ export function InvestmentsHubView() {
   const handleConfirmTrade = async (e: React.FormEvent) => {
     e.preventDefault();
     const ticker = tradeModal.ticker.trim().toUpperCase();
-    const qty = Number(tradeModal.quantity.replace(",", "."));
-    const price = Number(tradeModal.price.replace(",", "."));
-    const fees = Number(tradeModal.fees.replace(",", ".")) || 0;
-    const pvp = Number(tradeModal.pvp.replace(",", ".")) || null;
+    const qty = parseFlexibleNumber(tradeModal.quantity);
+    const price = parseFlexibleNumber(tradeModal.price);
+    const fees = parseFlexibleNumber(tradeModal.fees);
+    const pvp = parseFlexibleNumber(tradeModal.pvp) || null;
 
     if (!ticker || !Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || price <= 0) {
       toast.error("Preencha Ticker, Quantidade e Preço válidos.");
@@ -544,8 +545,8 @@ export function InvestmentsHubView() {
   const handleConfirmDividend = (e: React.FormEvent) => {
     e.preventDefault();
     const ticker = divModal.ticker.trim().toUpperCase();
-    const amount = Number(divModal.amount.replace(",", "."));
-    const perShare = Number(divModal.perShare.replace(",", ".")) || undefined;
+    const amount = parseFlexibleNumber(divModal.amount);
+    const perShare = parseFlexibleNumber(divModal.perShare) || undefined;
 
     if (!ticker || !Number.isFinite(amount) || amount <= 0) {
       toast.error("Informe o Ticker e o valor total recebido.");
@@ -568,16 +569,16 @@ export function InvestmentsHubView() {
     for (const asset of state.variableAssets) {
       const raw = manualPrices[asset.id];
       if (raw !== undefined) {
-        const num = Number(raw.replace(",", "."));
+        const num = parseFlexibleNumber(raw);
         if (Number.isFinite(num) && num > 0) {
           upsertVariableAsset({ ...asset, currentPrice: num });
         }
       }
     }
     updateSettings({
-      cdiAnnual: Number(manualRates.cdi.replace(",", ".")) || state.settings.cdiAnnual,
-      selicAnnual: Number(manualRates.selic.replace(",", ".")) || state.settings.selicAnnual,
-      ipcaAnnual: Number(manualRates.ipca.replace(",", ".")) || state.settings.ipcaAnnual,
+      cdiAnnual: parseFlexibleNumber(manualRates.cdi) || state.settings.cdiAnnual,
+      selicAnnual: parseFlexibleNumber(manualRates.selic) || state.settings.selicAnnual,
+      ipcaAnnual: parseFlexibleNumber(manualRates.ipca) || state.settings.ipcaAnnual,
     });
     toast.success("Cotações e taxas CDI/SELIC/IPCA atualizadas!");
     setQuotesModalOpen(false);
@@ -585,10 +586,14 @@ export function InvestmentsHubView() {
 
   const handleCreateFixedIncome = (e: React.FormEvent) => {
     e.preventDefault();
-    const principal = Number(fixedForm.principal.replace(",", "."));
-    const rateValue = Number(fixedForm.rateValue.replace(",", "."));
+    const principal = parseFlexibleNumber(fixedForm.principal);
+    const rateValue = parseFlexibleNumber(fixedForm.rateValue);
     if (!fixedForm.title.trim() || !Number.isFinite(principal) || principal <= 0) {
       toast.error("Informe o título e o valor aplicado.");
+      return;
+    }
+    if (!Number.isFinite(rateValue) || rateValue <= 0) {
+      toast.error("Informe uma taxa válida maior que zero (ex: 15,15).");
       return;
     }
     upsertFixedIncome({
@@ -597,7 +602,7 @@ export function InvestmentsHubView() {
       institution: fixedForm.institution.trim() || "Corretora",
       type: fixedForm.type,
       rateType: fixedForm.rateType,
-      rateValue: Number.isFinite(rateValue) && rateValue > 0 ? rateValue : 15.15,
+      rateValue,
       principal,
       applicationDate: fixedForm.applicationDate,
       maturityDate: fixedForm.noMaturity ? null : fixedForm.maturityDate,
@@ -616,8 +621,8 @@ export function InvestmentsHubView() {
 
   const handleCreateFund = (e: React.FormEvent) => {
     e.preventDefault();
-    const inv = Number(fundForm.investedAmount.replace(",", "."));
-    const cur = Number(fundForm.currentValue.replace(",", ".")) || inv;
+    const inv = parseFlexibleNumber(fundForm.investedAmount);
+    const cur = parseFlexibleNumber(fundForm.currentValue) || inv;
     if (!fundForm.name.trim() || !Number.isFinite(inv) || inv <= 0) {
       toast.error("Informe o nome do fundo e o valor aplicado.");
       return;

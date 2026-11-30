@@ -122,3 +122,34 @@ export function monthsBetweenIso(fromYm: string, toYm: string): number {
 export function uid(prefix = "id"): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
+
+/**
+ * Converte strings monetárias ou percentuais brasileiras/internacionais para número,
+ * aceitando símbolos como "%", "R$", espaços, pontos de milhar e vírgula decimal.
+ * Ex: "15,15%" -> 15.15 | "R$ 2.015,00" -> 2015 | "2015.50" -> 2015.5
+ */
+export function parseFlexibleNumber(raw: string | number | null | undefined): number {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : 0;
+  if (!raw) return 0;
+  const cleaned = String(raw)
+    .trim()
+    .replace(/[R$%\s]/gi, "");
+  if (!cleaned) return 0;
+
+  // Se tiver ponto e vírgula (ex: "2.015,00"), remove pontos de milhar e troca vírgula por ponto
+  if (cleaned.includes(".") && cleaned.includes(",")) {
+    const normalized = cleaned.replace(/\./g, "").replace(",", ".");
+    const num = Number(normalized);
+    return Number.isFinite(num) ? num : 0;
+  }
+
+  // Se tiver apenas vírgula (ex: "15,15"), troca vírgula por ponto
+  if (cleaned.includes(",")) {
+    const num = Number(cleaned.replace(",", "."));
+    return Number.isFinite(num) ? num : 0;
+  }
+
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : 0;
+}
+

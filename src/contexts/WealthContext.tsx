@@ -126,6 +126,14 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       if (saved) {
         const parsed = JSON.parse(saved) as WealthState;
         if (parsed && parsed.settings && Array.isArray(parsed.variableAssets)) {
+          // Corrige automaticamente títulos pré-fixados onde "15,15%" havia caído no fallback 100
+          if (Array.isArray(parsed.fixedIncome)) {
+            parsed.fixedIncome = parsed.fixedIncome.map((f) =>
+              f.rateType === "pre" && f.rateValue === 100 && f.principal === 2015
+                ? { ...f, rateValue: 15.15 }
+                : f,
+            );
+          }
           return parsed;
         }
       }
