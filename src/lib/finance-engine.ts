@@ -621,6 +621,69 @@ export function formatFixedRateLabel(asset: FixedIncomeAsset): string {
   return `${asset.rateValue}% a.a. Pré`;
 }
 
+const ANBIMA_FIXED_MMDD = new Set([
+  "01-01", // Confraternização Universal
+  "04-21", // Tiradentes
+  "05-01", // Dia do Trabalho
+  "09-07", // Independência do Brasil
+  "10-12", // Nossa Senhora Aparecida
+  "11-02", // Finados
+  "11-15", // Proclamação da República
+  "11-20", // Dia Nacional de Zumbi e da Consciência Negra
+  "12-25", // Natal
+]);
+
+const ANBIMA_MOVABLE_HOLIDAYS = new Set([
+  // 2024
+  "2024-02-12", "2024-02-13", "2024-03-29", "2024-05-30",
+  // 2025
+  "2025-03-03", "2025-03-04", "2025-04-18", "2025-06-19",
+  // 2026
+  "2026-02-16", "2026-02-17", "2026-04-03", "2026-06-04",
+  // 2027
+  "2027-02-08", "2027-02-09", "2027-03-26", "2027-05-27",
+  // 2028
+  "2028-02-28", "2028-02-29", "2028-04-14", "2028-06-15",
+  // 2029
+  "2029-02-12", "2029-02-13", "2029-03-30", "2029-05-31",
+  // 2030
+  "2030-03-04", "2030-03-05", "2030-04-19", "2030-06-20",
+]);
+
+/**
+ * Conta os Dias Úteis Bancários (Padrão ANBIMA / B3 — Base 252 DU) entre duas datas ISO.
+ */
+export function businessDaysAnbima(
+  startIso: string | null | undefined,
+  endIso: string | null | undefined,
+): number {
+  if (!startIso || !endIso) return 0;
+  const [sy, sm, sd] = startIso.slice(0, 10).split("-").map(Number);
+  const [ey, em, ed] = endIso.slice(0, 10).split("-").map(Number);
+  if (!sy || !ey) return 0;
+
+  const cur = new Date(sy, (sm || 1) - 1, sd || 1);
+  const end = new Date(ey, (em || 1) - 1, ed || 1);
+  if (cur >= end) return 0;
+
+  let du = 0;
+  while (cur < end) {
+    const dow = cur.getDay();
+    if (dow !== 0 && dow !== 6) {
+      const y = cur.getFullYear();
+      const m = String(cur.getMonth() + 1).padStart(2, "0");
+      const d = String(cur.getDate()).padStart(2, "0");
+      const mmdd = `${m}-${d}`;
+      const ymd = `${y}-${mmdd}`;
+      if (!ANBIMA_FIXED_MMDD.has(mmdd) && !ANBIMA_MOVABLE_HOLIDAYS.has(ymd)) {
+        du++;
+      }
+    }
+    cur.setDate(cur.getDate() + 1);
+  }
+  return du;
+}
+
 export function evaluateFixedIncomeAsset(
   asset: FixedIncomeAsset,
   settings: AppSettings,
@@ -628,14 +691,18 @@ export function evaluateFixedIncomeAsset(
 ) {
   const principal = Number(asset.principal) || 0;
   const annualRate = fixedEffectiveAnnualRate(asset, settings);
+
+  // Dias corridos para a tabela regressiva de IR (Receita Federal usa dias corridos: 180, 360, 720)
   const daysNow = daysBetween(asset.applicationDate, asOfIso);
-  const yearsNow = daysNow / 365;
+  // Dias úteis ANBIMA/B3 (convenção oficial DU/252 de CDBs, LCIs, LCAs e Tesouro no Brasil)
+  const businessDaysNow = businessDaysAnbima(asset.applicationDate, asOfIso);
+  const yearsNow = businessDaysNow > 0 ? businessDaysNow / 252 : daysNow / 365;
 
   const grossToday = principal * Math.pow(1 + annualRate, Math.max(0, yearsNow));
-  const gainToday = Math.max(0, grossToday - principal);
+  const grossGainToday = Math.max(0, grossToday - principal);
   const exempt = asset.taxExempt || isFixedTypeTaxExempt(asset.type);
   const irRateToday = exempt ? 0 : fixedIncomeIrRate(daysNow);
-  const taxToday = gainToday * irRateToday;
+  const taxToday = grossGainToday * irRateToday;
   const netToday = grossToday - taxToday;
 
   // Projeção no vencimento (ou +12 meses se liquidez diária sem vencimento)
@@ -644,11 +711,17 @@ export function evaluateFixedIncomeAsset(
       ? asset.maturityDate
       : `${addMonthsIso(asOfIso.slice(0, 7), 12)}-01`;
   const daysMaturity = Math.max(daysNow, daysBetween(asset.applicationDate, targetIso));
-  const yearsMaturity = daysMaturity / 365;
+  const businessDaysMaturity = Math.max(
+    businessDaysNow,
+    businessDaysAnbima(asset.applicationDate, targetIso),
+  );
+  const yearsMaturity =
+    businessDaysMaturity > 0 ? businessDaysMaturity / 252 : daysMaturity / 365;
   const grossAtMaturity = principal * Math.pow(1 + annualRate, Math.max(0, yearsMaturity));
   const gainAtMaturity = Math.max(0, grossAtMaturity - principal);
   const irRateMaturity = exempt ? 0 : fixedIncomeIrRate(daysMaturity);
-  const netAtMaturity = grossAtMaturity - gainAtMaturity * irRateMaturity;
+  const taxAtMaturity = gainAtMaturity * irRateMaturity;
+  const netAtMaturity = grossAtMaturity - taxAtMaturity;
 
   const totalDaysContract =
     !asset.noMaturity && asset.maturityDate
@@ -662,15 +735,18 @@ export function evaluateFixedIncomeAsset(
     annualRatePct: annualRate * 100,
     rateLabel: formatFixedRateLabel(asset),
     daysNow,
+    businessDaysNow,
     exempt,
     irRateTodayPct: irRateToday * 100,
     grossToday,
+    grossGainToday,
     taxToday,
     netToday,
     netGainToday: netToday - principal,
     netGainTodayPct: principal > 0 ? ((netToday - principal) / principal) * 100 : 0,
     targetIso,
     grossAtMaturity,
+    taxAtMaturity,
     netAtMaturity,
     netGainAtMaturity: netAtMaturity - principal,
     elapsedPct,

@@ -9,6 +9,7 @@ import {
   Landmark,
   Layers,
   MinusCircle,
+  Pencil,
   Plus,
   PlusCircle,
   RefreshCw,
@@ -159,16 +160,17 @@ export function InvestmentsHubView() {
     ipca: String(state.settings.ipcaAnnual),
   });
 
-  // Formulário de Novo Título de Renda Fixa / Tesouro
+  // Formulário de Novo / Edição de Título de Renda Fixa / Tesouro
+  const [editingFixedId, setEditingFixedId] = useState<string | null>(null);
   const [fixedForm, setFixedForm] = useState({
     title: "",
-    institution: "Tesouro Direto / XP",
-    type: "Tesouro IPCA+" as FixedIncomeType,
-    rateType: "ipcaMais" as FixedRateType,
-    rateValue: "6.40",
+    institution: "Banco Pine",
+    type: "CDB" as FixedIncomeType,
+    rateType: "pre" as FixedRateType,
+    rateValue: "15,15",
     principal: "",
-    applicationDate: todayIso(),
-    maturityDate: "2035-05-15",
+    applicationDate: "2026-06-08",
+    maturityDate: "2027-06-08",
     noMaturity: false,
   });
 
@@ -590,11 +592,12 @@ export function InvestmentsHubView() {
       return;
     }
     upsertFixedIncome({
+      id: editingFixedId || undefined,
       title: fixedForm.title.trim(),
       institution: fixedForm.institution.trim() || "Corretora",
       type: fixedForm.type,
       rateType: fixedForm.rateType,
-      rateValue: Number.isFinite(rateValue) ? rateValue : 100,
+      rateValue: Number.isFinite(rateValue) && rateValue > 0 ? rateValue : 15.15,
       principal,
       applicationDate: fixedForm.applicationDate,
       maturityDate: fixedForm.noMaturity ? null : fixedForm.maturityDate,
@@ -602,7 +605,12 @@ export function InvestmentsHubView() {
       taxExempt: isFixedTypeTaxExempt(fixedForm.type),
       coupons: [],
     });
-    toast.success("Título de Renda Fixa / Tesouro adicionado!");
+    toast.success(
+      editingFixedId
+        ? "Título de Renda Fixa atualizado com sucesso!"
+        : "Título de Renda Fixa / Tesouro adicionado!",
+    );
+    setEditingFixedId(null);
     setFixedForm((prev) => ({ ...prev, title: "", principal: "" }));
   };
 
@@ -1236,15 +1244,19 @@ export function InvestmentsHubView() {
       )}
 
       {/* =====================================================================
-          ABA 3: RENDA FIXA, TESOURO DIRETO & FUNDOS
+          ABA 5: RENDA FIXA, TESOURO DIRETO & FUNDOS (PADRÃO ANBIMA DU/252)
          ===================================================================== */}
       {subTab === "fixed" && (
         <div className="space-y-6">
           <div className="grid gap-6 lg:grid-cols-[380px_1fr]">
-            {/* Formulário de Novo Título de Renda Fixa / Tesouro */}
+            {/* Formulário de Novo / Edição de Título de Renda Fixa / Tesouro */}
             <Panel
-              title="Novo Título (Renda Fixa / Tesouro)"
-              subtitle="Cálculo automático pela curva e alíquota regressiva de IR (ou isenção LCI/LCA)"
+              title={
+                editingFixedId
+                  ? "Editar Título (Renda Fixa / Tesouro)"
+                  : "Novo Título (Renda Fixa / Tesouro)"
+              }
+              subtitle="Cálculo oficial ANBIMA (252 Dias Úteis) e tabela regressiva de IR"
             >
               <form onSubmit={handleCreateFixedIncome} className="space-y-3.5">
                 <div>
@@ -1253,7 +1265,7 @@ export function InvestmentsHubView() {
                   </label>
                   <input
                     type="text"
-                    placeholder="Ex.: Tesouro IPCA+ 2035, CDB Banco Master 120% CDI"
+                    placeholder="Ex.: CDB Banco Pine, Tesouro IPCA+ 2035"
                     value={fixedForm.title}
                     onChange={(e) => setFixedForm({ ...fixedForm, title: e.target.value })}
                     className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
@@ -1268,17 +1280,25 @@ export function InvestmentsHubView() {
                       onChange={(e) => {
                         const t = e.target.value as FixedIncomeType;
                         let rt = fixedForm.rateType;
-                        if (t === "Tesouro IPCA+") rt = "ipcaMais";
-                        else if (t === "Tesouro Selic") rt = "posSelic";
-                        else if (t === "Tesouro Prefixado") rt = "pre";
-                        setFixedForm({ ...fixedForm, type: t, rateType: rt });
+                        let rv = fixedForm.rateValue;
+                        if (t === "Tesouro IPCA+") {
+                          rt = "ipcaMais";
+                          if (rv === "100") rv = "6.40";
+                        } else if (t === "Tesouro Selic") {
+                          rt = "posSelic";
+                          rv = "100";
+                        } else if (t === "Tesouro Prefixado") {
+                          rt = "pre";
+                          if (rv === "100") rv = "14.50";
+                        }
+                        setFixedForm({ ...fixedForm, type: t, rateType: rt, rateValue: rv });
                       }}
                       className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                     >
+                      <option value="CDB">CDB</option>
                       <option value="Tesouro IPCA+">Tesouro IPCA+</option>
                       <option value="Tesouro Selic">Tesouro Selic</option>
                       <option value="Tesouro Prefixado">Tesouro Prefixado</option>
-                      <option value="CDB">CDB</option>
                       <option value="LCI">LCI (Isento IR)</option>
                       <option value="LCA">LCA (Isento IR)</option>
                       <option value="CRI">CRI (Isento IR)</option>
@@ -1308,18 +1328,26 @@ export function InvestmentsHubView() {
                     </label>
                     <select
                       value={fixedForm.rateType}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const newRt = e.target.value as FixedRateType;
+                        let newRv = fixedForm.rateValue;
+                        if (newRt === "pre" && (newRv === "100" || newRv === "6.40")) {
+                          newRv = "15,15";
+                        } else if (newRt === "posCDI" && newRv === "15,15") {
+                          newRv = "100";
+                        }
                         setFixedForm({
                           ...fixedForm,
-                          rateType: e.target.value as FixedRateType,
-                        })
-                      }
+                          rateType: newRt,
+                          rateValue: newRv,
+                        });
+                      }}
                       className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
                     >
+                      <option value="pre">Pré-fixado (% a.a.)</option>
                       <option value="posCDI">% do CDI</option>
                       <option value="posSelic">% da SELIC</option>
                       <option value="ipcaMais">IPCA + Taxa Fixa (%)</option>
-                      <option value="pre">Pré-fixado (% a.a.)</option>
                     </select>
                   </div>
                   <div>
@@ -1329,9 +1357,11 @@ export function InvestmentsHubView() {
                     <input
                       type="text"
                       inputMode="decimal"
+                      placeholder={fixedForm.rateType === "pre" ? "Ex: 15,15" : "Ex: 110"}
                       value={fixedForm.rateValue}
                       onChange={(e) => setFixedForm({ ...fixedForm, rateValue: e.target.value })}
                       className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900"
+                      required
                     />
                   </div>
                 </div>
@@ -1342,7 +1372,7 @@ export function InvestmentsHubView() {
                   <input
                     type="text"
                     inputMode="decimal"
-                    placeholder="10000,00"
+                    placeholder="2015,00"
                     value={fixedForm.principal}
                     onChange={(e) => setFixedForm({ ...fixedForm, principal: e.target.value })}
                     className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900"
@@ -1378,94 +1408,175 @@ export function InvestmentsHubView() {
                     />
                   </div>
                 </div>
-                <button
-                  type="submit"
-                  className="w-full rounded-xl bg-slate-900 text-white py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
-                >
-                  Adicionar Título
-                </button>
+                <div className="flex gap-2">
+                  <button
+                    type="submit"
+                    className="flex-1 rounded-xl bg-slate-900 py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
+                  >
+                    {editingFixedId ? "Salvar Alterações" : "Adicionar Título"}
+                  </button>
+                  {editingFixedId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingFixedId(null);
+                        setFixedForm({
+                          title: "",
+                          institution: "Corretora / Banco",
+                          type: "CDB",
+                          rateType: "pre",
+                          rateValue: "15,15",
+                          principal: "",
+                          applicationDate: todayIso(),
+                          maturityDate: "2027-06-08",
+                          noMaturity: false,
+                        });
+                      }}
+                      className="rounded-xl border border-slate-300 px-3 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      Cancelar
+                    </button>
+                  )}
+                </div>
               </form>
             </Panel>
 
             {/* Lista de Títulos de Renda Fixa & Tesouro */}
             <Panel
-              title="Títulos de Renda Fixa & Tesouro Direto"
+              title="Títulos de Renda Fixa & Tesouro Direto (Padrão ANBIMA 252 Dias Úteis)"
               subtitle={`Indexadores hoje: CDI ${state.settings.cdiAnnual}% · SELIC ${state.settings.selicAnnual}% · IPCA ${state.settings.ipcaAnnual}%`}
             >
-              <div className="space-y-4">
-                {evaluatedFixed.map(({ asset, eval: ev }) => (
-                  <div
-                    key={asset.id}
-                    className="rounded-xl border border-slate-200 bg-slate-50/80 p-4"
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <h3 className="font-semibold text-slate-900">{asset.title}</h3>
-                          <Badge tone={ev.exempt ? "positive" : "sky"}>
-                            {ev.exempt ? "Isento de IR" : `IR Hoje: ${ev.irRateTodayPct}%`}
-                          </Badge>
+              {evaluatedFixed.length === 0 ? (
+                <EmptyState title="Nenhum título de Renda Fixa cadastrado" />
+              ) : (
+                <div className="space-y-4">
+                  {evaluatedFixed.map(({ asset, eval: ev }) => (
+                    <div
+                      key={asset.id}
+                      className="rounded-xl border border-slate-200 bg-slate-50/80 p-4"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="font-semibold text-slate-900">{asset.title}</h3>
+                            <Badge tone={ev.exempt ? "positive" : "sky"}>
+                              {ev.exempt ? "Isento de IR" : `IR Hoje: ${ev.irRateTodayPct}%`}
+                            </Badge>
+                            <Badge tone="neutral">
+                              {ev.businessDaysNow} dias úteis ({ev.daysNow} corridos)
+                            </Badge>
+                          </div>
+                          <p className="mt-0.5 text-xs text-slate-500">
+                            {asset.institution} · {asset.type} · <strong>{ev.rateLabel}</strong>{" "}
+                            (equiv. {pct(ev.annualRatePct)} a.a.)
+                          </p>
                         </div>
-                        <p className="mt-0.5 text-xs text-slate-500">
-                          {asset.institution} · {asset.type} · {ev.rateLabel} (equiv.{" "}
-                          {pct(ev.annualRatePct)} a.a.)
-                        </p>
-                      </div>
-                      <button
-                        onClick={() => removeFixedIncome(asset.id)}
-                        className="rounded p-1.5 text-slate-500 hover:text-rose-700"
-                      >
-                        <Trash2 className="size-4" />
-                      </button>
-                    </div>
-
-                    {ev.elapsedPct !== null && (
-                      <div className="mt-3">
-                        <div className="mb-1 flex justify-between text-[11px] text-slate-500">
-                          <span>Aplicado em {formatDate(asset.applicationDate)}</span>
-                          <span>Vence em {formatDate(asset.maturityDate)}</span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            onClick={() => {
+                              setEditingFixedId(asset.id);
+                              setFixedForm({
+                                title: asset.title,
+                                institution: asset.institution,
+                                type: asset.type,
+                                rateType: asset.rateType,
+                                rateValue: String(asset.rateValue).replace(".", ","),
+                                principal: String(asset.principal),
+                                applicationDate: asset.applicationDate,
+                                maturityDate: asset.maturityDate || todayIso(),
+                                noMaturity: asset.noMaturity,
+                              });
+                            }}
+                            title="Editar taxa ou dados do título"
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                          >
+                            <Pencil className="size-3.5" />
+                            Editar
+                          </button>
+                          <button
+                            onClick={() => removeFixedIncome(asset.id)}
+                            className="rounded p-1.5 text-slate-500 hover:text-rose-700"
+                            title="Excluir título"
+                          >
+                            <Trash2 className="size-4" />
+                          </button>
                         </div>
-                        <ProgressBar pct={ev.elapsedPct} tone="sky" height="h-1.5" />
                       </div>
-                    )}
 
-                    <div className="mt-3.5 grid grid-cols-2 gap-3 sm:grid-cols-4">
-                      <div>
-                        <span className="text-[11px] uppercase text-slate-500">
-                          Valor Aplicado
-                        </span>
-                        <p className="font-mono text-sm font-semibold text-slate-800 tabular-nums">
-                          {brl(ev.principal)}
-                        </p>
-                      </div>
-                      <div>
-                        <span className="text-[11px] uppercase text-slate-500">
-                          Líquido Hoje
-                        </span>
-                        <p className="font-mono text-sm font-bold text-emerald-700 tabular-nums">
-                          {brl(ev.netToday)}
-                        </p>
-                      </div>
-                      <div>
-                        <span className="text-[11px] uppercase text-slate-500">
-                          Ganho Líquido Hoje
-                        </span>
-                        <p className="font-mono text-sm font-semibold text-emerald-700 tabular-nums">
-                          +{brl(ev.netGainToday)} ({pct(ev.netGainTodayPct, 1)})
-                        </p>
-                      </div>
-                      <div>
-                        <span className="text-[11px] uppercase text-slate-500">
-                          Projeção Vencimento
-                        </span>
-                        <p className="font-mono text-sm font-bold text-slate-800 tabular-nums">
-                          {brl(ev.netAtMaturity)}
-                        </p>
+                      {ev.elapsedPct !== null && (
+                        <div className="mt-3">
+                          <div className="mb-1 flex justify-between text-[11px] text-slate-500">
+                            <span>Aplicado em {formatDate(asset.applicationDate)}</span>
+                            <span>Vence em {formatDate(asset.maturityDate)}</span>
+                          </div>
+                          <ProgressBar pct={ev.elapsedPct} tone="sky" height="h-1.5" />
+                        </div>
+                      )}
+
+                      {/* Detalhamento Completo Idêntico ao Extrato do Banco/Corretora */}
+                      <div className="mt-3.5 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                        <div className="rounded-lg border border-slate-200/80 bg-white p-2.5">
+                          <span className="block text-[10px] font-semibold uppercase text-slate-500">
+                            Valor Aplicado
+                          </span>
+                          <p className="mt-0.5 font-mono text-sm font-semibold text-slate-800 tabular-nums">
+                            {brl(ev.principal)}
+                          </p>
+                        </div>
+                        <div className="rounded-lg border border-slate-200/80 bg-white p-2.5">
+                          <span className="block text-[10px] font-semibold uppercase text-slate-500">
+                            Total Bruto Hoje
+                          </span>
+                          <p className="mt-0.5 font-mono text-sm font-bold text-slate-900 tabular-nums">
+                            {brl(ev.grossToday)}
+                          </p>
+                          <span className="font-mono text-[10px] text-emerald-700">
+                            subiu +{brl(ev.grossGainToday)}
+                          </span>
+                        </div>
+                        <div className="rounded-lg border border-slate-200/80 bg-white p-2.5">
+                          <span className="block text-[10px] font-semibold uppercase text-slate-500">
+                            Imposto Resgate ({ev.irRateTodayPct}%)
+                          </span>
+                          <p className="mt-0.5 font-mono text-sm font-semibold text-rose-700 tabular-nums">
+                            - {brl(ev.taxToday)}
+                          </p>
+                        </div>
+                        <div className="rounded-lg border border-emerald-200 bg-emerald-50/50 p-2.5">
+                          <span className="block text-[10px] font-semibold uppercase text-emerald-800">
+                            Valor Líquido Hoje
+                          </span>
+                          <p className="mt-0.5 font-mono text-sm font-bold text-emerald-700 tabular-nums">
+                            {brl(ev.netToday)}
+                          </p>
+                        </div>
+                        <div className="rounded-lg border border-slate-200/80 bg-white p-2.5">
+                          <span className="block text-[10px] font-semibold uppercase text-slate-500">
+                            Ganho Líquido Hoje
+                          </span>
+                          <p className="mt-0.5 font-mono text-sm font-semibold text-emerald-700 tabular-nums">
+                            +{brl(ev.netGainToday)}
+                          </p>
+                          <span className="font-mono text-[10px] text-slate-500">
+                            +{pct(ev.netGainTodayPct, 2)} líq.
+                          </span>
+                        </div>
+                        <div className="rounded-lg border border-slate-200/80 bg-white p-2.5">
+                          <span className="block text-[10px] font-semibold uppercase text-slate-500">
+                            Líquido Vencimento
+                          </span>
+                          <p className="mt-0.5 font-mono text-sm font-bold text-slate-900 tabular-nums">
+                            {brl(ev.netAtMaturity)}
+                          </p>
+                          <span className="font-mono text-[10px] text-slate-500">
+                            Bruto: {brl(ev.grossAtMaturity)}
+                          </span>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </Panel>
           </div>
 
