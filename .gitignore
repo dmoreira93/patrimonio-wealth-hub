@@ -6,3 +6,11 @@ dist-ssr
 .env.*
 .DS_Store
 tsconfig.tsbuildinfo
+*.keystore
+*.jks
+*.apk
+android/local.properties
+android/.gradle
+android/app/build
+android/build
+android/capacitor-cordova-android-plugins/build

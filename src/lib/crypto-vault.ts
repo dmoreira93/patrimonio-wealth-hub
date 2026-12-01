@@ -1,7 +1,11 @@
 /**
  * AES-GCM 256-bit + PBKDF2 (120,000 iterations, SHA-256) Cryptographic Vault
- * for Encrypted JSON Backups, Local File Sync & GitHub Cloud Backup.
+ * for Encrypted JSON Backups, Local File Sync & Native Android Share.
  */
+
+import { Capacitor } from "@capacitor/core";
+import { Directory, Encoding, Filesystem } from "@capacitor/filesystem";
+import { Share } from "@capacitor/share";
 
 const PBKDF2_ITERATIONS = 120_000;
 
@@ -9,7 +13,7 @@ function bufToB64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
   let binary = "";
   for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
+    binary += String.fromCharCode(bytes[i]!);
   }
   return btoa(binary);
 }
@@ -99,8 +103,31 @@ export async function decryptWealthState<T>(
   return JSON.parse(jsonText) as T;
 }
 
-export function downloadJsonFile(filename: string, contentObj: unknown) {
-  const blob = new Blob([JSON.stringify(contentObj, null, 2)], {
+export async function downloadJsonFile(filename: string, contentObj: unknown) {
+  const jsonString = JSON.stringify(contentObj, null, 2);
+
+  // No APK Android nativo, grava no cache e abre a gaveta nativa de compartilhamento (Drive, WhatsApp, Arquivos)
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const written = await Filesystem.writeFile({
+        path: filename,
+        data: jsonString,
+        directory: Directory.Cache,
+        encoding: Encoding.UTF8,
+      });
+      await Share.share({
+        title: filename,
+        text: "Backup Patrimônio Hub",
+        url: written.uri,
+        dialogTitle: "Salvar ou Compartilhar Backup",
+      });
+      return;
+    } catch (e) {
+      console.warn("Falha no compartilhamento nativo, tentando fallback web:", e);
+    }
+  }
+
+  const blob = new Blob([jsonString], {
     type: "application/json;charset=utf-8",
   });
   const url = URL.createObjectURL(blob);

@@ -6,6 +6,8 @@
  * desejado, pois o investidor pode ter comprado/vendido cotas entre a Data-Com e hoje.
  */
 
+import { Capacitor, CapacitorHttp } from "@capacitor/core";
+
 export interface OfficialDividendLookupResult {
   ticker: string;
   lastDividendPerShare: number;
@@ -122,6 +124,61 @@ async function fetchYahooChartWithDividends(ticker: string): Promise<{
     symbol,
   )}?range=1y&interval=1d&events=div`;
 
+  const parseYahooJson = (json: any) => {
+    const result = json?.chart?.result?.[0];
+    if (!result) return null;
+
+    const price = Number(result?.meta?.regularMarketPrice) || null;
+    const divObj = result?.events?.dividends;
+    if (!divObj || typeof divObj !== "object") {
+      return { price, lastDiv: null, monthlyAvgDiv: null, lastExDateIso: null };
+    }
+
+    const divList = Object.values(divObj) as { amount: number; date: number }[];
+    if (divList.length === 0) {
+      return { price, lastDiv: null, monthlyAvgDiv: null, lastExDateIso: null };
+    }
+
+    divList.sort((a, b) => b.date - a.date);
+    const latest = divList[0]!;
+    const lastDiv = Number(Number(latest.amount).toFixed(4));
+    const total12m = divList.reduce((s, d) => s + (Number(d.amount) || 0), 0);
+    const isFii = clean.endsWith("11");
+    const monthlyAvgDiv = isFii
+      ? lastDiv
+      : Number((divList.length >= 6 ? lastDiv : total12m / 12).toFixed(4));
+
+    const dt = new Date(latest.date * 1000);
+    const lastExDateIso = dt.toISOString().slice(0, 10);
+
+    return {
+      price,
+      lastDiv,
+      monthlyAvgDiv: monthlyAvgDiv > 0 ? monthlyAvgDiv : lastDiv,
+      lastExDateIso,
+    };
+  };
+
+  // No APK Android nativo, usa CapacitorHttp direto sem bloqueio de CORS
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const response = await CapacitorHttp.get({
+        url: targetUrl,
+        headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 14)" },
+        connectTimeout: 6000,
+        readTimeout: 6000,
+      });
+      if (response.status >= 200 && response.status < 300 && response.data) {
+        const data =
+          typeof response.data === "string" ? JSON.parse(response.data) : response.data;
+        const parsed = parseYahooJson(data);
+        if (parsed) return parsed;
+      }
+    } catch {
+      // Fallback para endpoints web abaixo
+    }
+  }
+
   // Tentamos via proxy CORS allorigins (para chamadas a partir do navegador) e direto como fallback
   const endpoints = [
     `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`,
@@ -137,40 +194,8 @@ async function fetchYahooChartWithDividends(ticker: string): Promise<{
       if (!res.ok) continue;
 
       const json = await res.json();
-      const result = json?.chart?.result?.[0];
-      if (!result) continue;
-
-      const price = Number(result?.meta?.regularMarketPrice) || null;
-      const divObj = result?.events?.dividends;
-      if (!divObj || typeof divObj !== "object") {
-        return { price, lastDiv: null, monthlyAvgDiv: null, lastExDateIso: null };
-      }
-
-      const divList = Object.values(divObj) as { amount: number; date: number }[];
-      if (divList.length === 0) {
-        return { price, lastDiv: null, monthlyAvgDiv: null, lastExDateIso: null };
-      }
-
-      divList.sort((a, b) => b.date - a.date);
-      const latest = divList[0]!;
-      const lastDiv = Number(Number(latest.amount).toFixed(4));
-      const total12m = divList.reduce((s, d) => s + (Number(d.amount) || 0), 0);
-      // Para FIIs (que pagam todo mês), usamos o último dividendo anunciado;
-      // Para Ações (que às vezes pagam trimestral/semestral), oferecemos tanto o último anúncio quanto a média mensal
-      const isFii = clean.endsWith("11");
-      const monthlyAvgDiv = isFii
-        ? lastDiv
-        : Number((divList.length >= 6 ? lastDiv : total12m / 12).toFixed(4));
-
-      const dt = new Date(latest.date * 1000);
-      const lastExDateIso = dt.toISOString().slice(0, 10);
-
-      return {
-        price,
-        lastDiv,
-        monthlyAvgDiv: monthlyAvgDiv > 0 ? monthlyAvgDiv : lastDiv,
-        lastExDateIso,
-      };
+      const parsed = parseYahooJson(json);
+      if (parsed) return parsed;
     } catch {
       // Tenta próximo endpoint
     }

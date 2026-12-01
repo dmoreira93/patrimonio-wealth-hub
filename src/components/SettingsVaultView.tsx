@@ -35,6 +35,8 @@ export function SettingsVaultView() {
     pushAllTickersToGoogleSheet,
     pushToSupabaseCloud,
     pullFromSupabaseCloud,
+    pushStateToSheetCloud,
+    pullStateFromSheetCloud,
   } = useWealth();
 
   const [vaultPassword, setVaultPassword] = useState("");
@@ -168,6 +170,34 @@ export function SettingsVaultView() {
               >
                 {showScriptCode ? "Ocultar Código Apps Script" : "Ver Código Apps Script Pronto"}
               </button>
+            </div>
+
+            {/* Sincronização Nuvem PC <-> Android APK pela própria Planilha */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
+              <p className="text-xs font-semibold text-slate-800">
+                Sincronizar Computador ↔ Celular (APK Android) via Planilha
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                Salva ou restaura todos os seus lançamentos (cartões, faturas, ações, CDBs e financiamentos) na aba <code className="font-mono">_AppBackup</code> da sua Planilha Google.
+              </p>
+              <div className="mt-2.5 flex flex-wrap gap-2">
+                <button
+                  onClick={pushStateToSheetCloud}
+                  disabled={isSyncingSheet}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  <Cloud className="size-3.5" />
+                  Salvar Tudo na Planilha
+                </button>
+                <button
+                  onClick={pullStateFromSheetCloud}
+                  disabled={isSyncingSheet}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 transition hover:bg-slate-100 disabled:opacity-50"
+                >
+                  <Download className="size-3.5" />
+                  Carregar Tudo da Planilha
+                </button>
+              </div>
             </div>
 
             {showScriptCode && (

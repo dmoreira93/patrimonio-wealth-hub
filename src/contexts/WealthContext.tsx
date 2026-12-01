@@ -22,6 +22,8 @@ import { todayIso, uid } from "../lib/format";
 import { createInitialSeedState } from "../lib/seed";
 import {
   fetchQuotesFromGoogleSheet,
+  pullFullStateFromGoogleSheet,
+  pushFullStateToGoogleSheet,
   pushTradeOrTickerToGoogleSheet,
 } from "../lib/google-sheets";
 import {
@@ -114,9 +116,11 @@ interface WealthContextValue {
   removeGoal: (id: string) => void;
   contributeToGoal: (goalId: string, amount: number) => void;
 
-  // Cloud Sync
+  // Cloud Sync (Supabase & Planilha Google PC <-> Android)
   pushToSupabaseCloud: () => Promise<void>;
   pullFromSupabaseCloud: () => Promise<void>;
+  pushStateToSheetCloud: () => Promise<void>;
+  pullStateFromSheetCloud: () => Promise<void>;
 }
 
 const WealthContext = createContext<WealthContextValue | null>(null);
@@ -1084,6 +1088,34 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const pushStateToSheetCloud = async () => {
+    setIsSyncingSheet(true);
+    try {
+      const res = await pushFullStateToGoogleSheet(state.settings.b3SheetApiUrl, state);
+      if (res.ok) toast.success(res.message);
+      else toast.error(res.message);
+    } finally {
+      setIsSyncingSheet(false);
+    }
+  };
+
+  const pullStateFromSheetCloud = async () => {
+    setIsSyncingSheet(true);
+    try {
+      const res = await pullFullStateFromGoogleSheet<WealthState>(
+        state.settings.b3SheetApiUrl,
+      );
+      if (res.ok && res.state) {
+        setState(res.state);
+        toast.success(res.message);
+      } else {
+        toast.error(res.message);
+      }
+    } finally {
+      setIsSyncingSheet(false);
+    }
+  };
+
   return (
     <WealthContext.Provider
       value={{
@@ -1135,6 +1167,8 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
         contributeToGoal,
         pushToSupabaseCloud,
         pullFromSupabaseCloud,
+        pushStateToSheetCloud,
+        pullStateFromSheetCloud,
       }}
     >
       {children}

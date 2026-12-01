@@ -32,18 +32,20 @@ export function LoginGate({
   };
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-[#F8FAFC] px-4 py-12 text-slate-900">
+    <div className="pt-safe pb-safe flex min-h-screen flex-col items-center justify-center bg-[#F8FAFC] px-4 py-10 text-slate-900">
       <div className="w-full max-w-md">
         {/* Cabeçalho da Marca */}
         <div className="mb-8 flex flex-col items-center text-center">
-          <div className="mb-3 flex size-12 items-center justify-center rounded-2xl bg-slate-900 text-white shadow-sm">
-            <Sparkles className="size-5" />
-          </div>
+          <img
+            src="/app-icon.png"
+            alt="Patrimônio Hub"
+            className="mb-3.5 size-14 rounded-2xl border border-slate-200 object-cover shadow-sm"
+          />
           <span className="text-[11px] font-bold uppercase tracking-[0.22em] text-slate-500">
             Acesso Restrito
           </span>
           <h1 className="mt-1 font-serif text-2xl font-bold tracking-tight text-slate-900">
-            Patrimônio &amp; Wealth Hub
+            Patrimônio Hub
           </h1>
           <p className="mt-1 text-xs text-slate-500">
             Informe suas credenciais para desbloquear seu ambiente financeiro

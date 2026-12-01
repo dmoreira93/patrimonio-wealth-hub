@@ -108,7 +108,9 @@ export async function verifyLoginCredentials(
       displayName: target.displayName || DEFAULT_DISPLAY_NAME,
       authenticatedAt: new Date().toISOString(),
     };
-    sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(sessionUser));
+    const serialized = JSON.stringify(sessionUser);
+    sessionStorage.setItem(SESSION_STORAGE_KEY, serialized);
+    localStorage.setItem(SESSION_STORAGE_KEY, serialized);
     return { ok: true, user: sessionUser };
   }
 
@@ -117,7 +119,9 @@ export async function verifyLoginCredentials(
 
 export function getActiveSessionUser(): AuthenticatedUser | null {
   try {
-    const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
+    const raw =
+      sessionStorage.getItem(SESSION_STORAGE_KEY) ||
+      localStorage.getItem(SESSION_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as AuthenticatedUser;
     if (parsed && parsed.username && parsed.displayName) {
@@ -131,6 +135,7 @@ export function getActiveSessionUser(): AuthenticatedUser | null {
 
 export function clearActiveSession(): void {
   sessionStorage.removeItem(SESSION_STORAGE_KEY);
+  localStorage.removeItem(SESSION_STORAGE_KEY);
 }
 
 export async function updateAccountPassword(
