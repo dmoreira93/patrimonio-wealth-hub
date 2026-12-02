@@ -1,8 +1,10 @@
 import React, { useMemo, useState } from "react";
 import {
   Calendar,
+  CheckCircle2,
   CloudUpload,
   Coins,
+  Copy,
   ExternalLink,
   Globe,
   HandCoins,
@@ -38,6 +40,10 @@ import {
 } from "recharts";
 import { toast } from "sonner";
 import { useWealth } from "../contexts/WealthContext";
+import {
+  GOOGLE_APPS_SCRIPT_TEMPLATE,
+  inferVariableAssetType,
+} from "../lib/google-sheets";
 import {
   brl,
   compactBrl,
@@ -81,6 +87,8 @@ export function InvestmentsHubView() {
   const {
     state,
     isSyncingSheet,
+    sheetWriteReady,
+    refreshSheetWriteStatus,
     updateSettings,
     upsertVariableAsset,
     removeVariableAsset,
@@ -177,7 +185,8 @@ export function InvestmentsHubView() {
     noMaturity: false,
   });
 
-  // Formulário de Novo Fundo
+  // Formulário de Novo / Edição de Fundo
+  const [editingFundId, setEditingFundId] = useState<string | null>(null);
   const [fundForm, setFundForm] = useState({
     name: "",
     institution: "",
@@ -630,13 +639,19 @@ export function InvestmentsHubView() {
       return;
     }
     upsertFund({
+      id: editingFundId || undefined,
       name: fundForm.name.trim(),
       institution: fundForm.institution.trim() || "Corretora",
       type: fundForm.type,
       investedAmount: inv,
       currentValue: cur,
     });
-    toast.success("Fundo de investimento cadastrado!");
+    toast.success(
+      editingFundId
+        ? "Fundo atualizado no site e sincronizado com a planilha!"
+        : "Fundo de investimento cadastrado!",
+    );
+    setEditingFundId(null);
     setFundForm({
       name: "",
       institution: "",
@@ -649,9 +664,9 @@ export function InvestmentsHubView() {
   return (
     <div className="space-y-6">
       <SectionHeader
-        eyebrow="Central de Ativos & GOOGLEFINANCE"
+        eyebrow="Central de Ativos & Sincronização Bidirecional Google Sheets"
         title="Carteira de Investimentos & Perspectiva Patrimonial"
-        subtitle="Ações, FIIs (sincronizados com Planilha Google), Tesouro Direto, Renda Fixa (com IR regressivo), Fundos e Proventos"
+        subtitle="Ações, FIIs, BDRs, ETFs, Renda Fixa e Fundos — alimentando e lendo sua planilha Banco_Dados_FIN automaticamente"
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -671,10 +686,20 @@ export function InvestmentsHubView() {
             <button
               onClick={syncWithGoogleSheet}
               disabled={isSyncingSheet}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 transition hover:border-amber-400/50 hover:text-slate-700"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 transition hover:bg-slate-100"
+              title="Puxa cotações GOOGLEFINANCE, P/VP e ativos da planilha Banco_Dados_FIN"
             >
               <RefreshCw className={`size-3.5 ${isSyncingSheet ? "animate-spin" : ""}`} />
-              Sincronizar GOOGLEFINANCE
+              Ler da Planilha
+            </button>
+            <button
+              onClick={pushAllTickersToGoogleSheet}
+              disabled={isSyncingSheet}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-3.5 py-2 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-50"
+              title="Envia todas as Ações, FIIs, BDRs, Fundos e Renda Fixa do site para alimentar a planilha Banco_Dados_FIN"
+            >
+              <CloudUpload className="size-3.5" />
+              Alimentar Planilha
             </button>
             <button
               onClick={() => {
@@ -698,6 +723,57 @@ export function InvestmentsHubView() {
           </div>
         }
       />
+
+      {/* Aviso Inteligente caso a planilha Banco_Dados_FIN ainda esteja com o script antigo (somente leitura sem doPost) */}
+      {sheetWriteReady === false && (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-4 shadow-2xs">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1">
+              <p className="text-xs font-bold text-slate-900">
+                Ative a Gravação Automática na sua planilha <code className="font-mono">Banco_Dados_FIN</code> (1 vez só)
+              </p>
+              <p className="text-xs text-slate-600">
+                As abas <strong className="text-slate-800">CARTEIRA</strong>, <strong className="text-slate-800">FUNDOS</strong>, <strong className="text-slate-800">RENDA_FIXA</strong>, <strong className="text-slate-800">ORDENS</strong> e <strong className="text-slate-800">PROVENTOS</strong> já estão criadas na sua planilha! Porém o código antigo em <em>Extensões &gt; Apps Script</em> só possui leitura (<code className="font-mono">doGet</code>). Copie o código v2.0 abaixo, cole no Apps Script da planilha e clique em <strong>Implantar &gt; Gerenciar implantações &gt; Editar (lápis) &gt; Nova versão &gt; Implantar</strong>.
+              </p>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard.writeText(GOOGLE_APPS_SCRIPT_TEMPLATE);
+                  toast.success("Código Apps Script v2.0 copiado! Cole em Extensões > Apps Script na planilha.");
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+              >
+                <Copy className="size-3.5" />
+                1. Copiar Código (doPost)
+              </button>
+              {state.settings.googleSpreadsheetUrl && (
+                <a
+                  href={state.settings.googleSpreadsheetUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100"
+                >
+                  <ExternalLink className="size-3.5" />
+                  2. Abrir Planilha
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  await refreshSheetWriteStatus();
+                  await pushAllTickersToGoogleSheet();
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+              >
+                <CheckCircle2 className="size-3.5" />
+                3. Testar &amp; Alimentar Agora
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* KPIs Consolidados de Todos os Investimentos */}
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
@@ -1637,7 +1713,10 @@ export function InvestmentsHubView() {
 
           {/* Fundos de Investimento & Previdência */}
           <div className="grid gap-6 lg:grid-cols-[380px_1fr]">
-            <Panel title="Novo Fundo / Previdência" subtitle="Multimercado, PGBL/VGBL, Cambial...">
+            <Panel
+              title={editingFundId ? "Editar / Novo Aporte em Fundo" : "Novo Fundo / Previdência"}
+              subtitle="Multimercado, Renda Fixa, PGBL/VGBL, Ações, Cambial — alimenta a aba FUNDOS na planilha"
+            >
               <form onSubmit={handleCreateFund} className="space-y-3.5">
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-700">
@@ -1713,12 +1792,32 @@ export function InvestmentsHubView() {
                     />
                   </div>
                 </div>
-                <button
-                  type="submit"
-                  className="w-full rounded-xl bg-slate-900 text-white py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
-                >
-                  Salvar Fundo
-                </button>
+                <div className="flex gap-2">
+                  {editingFundId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingFundId(null);
+                        setFundForm({
+                          name: "",
+                          institution: "",
+                          type: "Multimercado",
+                          investedAmount: "",
+                          currentValue: "",
+                        });
+                      }}
+                      className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-medium text-slate-700"
+                    >
+                      Cancelar
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    className="flex-1 rounded-xl bg-slate-900 text-white py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
+                  >
+                    {editingFundId ? "Atualizar & Alimentar Planilha" : "Salvar Fundo & Alimentar Planilha"}
+                  </button>
+                </div>
               </form>
             </Panel>
 
@@ -1739,12 +1838,32 @@ export function InvestmentsHubView() {
                             {f.type} · {f.institution}
                           </p>
                         </div>
-                        <button
-                          onClick={() => removeFund(f.id)}
-                          className="text-slate-500 hover:text-rose-700"
-                        >
-                          <Trash2 className="size-4" />
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingFundId(f.id);
+                              setFundForm({
+                                name: f.name,
+                                institution: f.institution,
+                                type: f.type,
+                                investedAmount: String(f.investedAmount),
+                                currentValue: String(f.currentValue),
+                              });
+                            }}
+                            title="Editar ou somar novo aporte no fundo"
+                            className="text-slate-500 hover:text-slate-900"
+                          >
+                            <Pencil className="size-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => removeFund(f.id)}
+                            className="text-slate-500 hover:text-rose-700"
+                          >
+                            <Trash2 className="size-4" />
+                          </button>
+                        </div>
                       </div>
                       <div className="mt-3 grid grid-cols-3 gap-2">
                         <div>
@@ -2478,15 +2597,31 @@ export function InvestmentsHubView() {
             </div>
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-700">
-                Ticker (B3)
+                Ticker (B3 / BDR)
               </label>
               <input
                 type="text"
-                placeholder="Ex: PETR4, MXRF11"
+                placeholder="Ex: PETR4, MXRF11, NVDC34"
                 value={tradeModal.ticker}
-                onChange={(e) =>
-                  setTradeModal({ ...tradeModal, ticker: e.target.value.toUpperCase() })
-                }
+                onChange={(e) => {
+                  const upper = e.target.value.toUpperCase();
+                  const detected = inferVariableAssetType(upper);
+                  const existing = state.variableAssets.find(
+                    (a) => a.ticker.toUpperCase() === upper.trim(),
+                  );
+                  setTradeModal({
+                    ...tradeModal,
+                    ticker: upper,
+                    assetType: existing ? existing.type : detected,
+                    segment: existing
+                      ? existing.segment
+                      : detected === "BDR"
+                        ? "BDR / Internacional"
+                        : detected === "FII"
+                          ? "FII"
+                          : tradeModal.segment,
+                  });
+                }}
                 className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-sm uppercase text-slate-900"
                 required
               />

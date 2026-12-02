@@ -1,9 +1,16 @@
 import type { WealthState } from "../types/wealth";
 import { currentMonthIso } from "./format";
 
+export const DEFAULT_B3_SHEET_API_URL =
+  "https://script.google.com/macros/s/AKfycbwQfUIQZZAhJtYYhX_NdG8dEUB5N_KiUH6dlxpv643nPvyQSVo2KW9k6kMm_Jm_IrkD/exec";
+
+export const DEFAULT_GOOGLE_SPREADSHEET_URL =
+  "https://docs.google.com/spreadsheets/d/1pQtoagBRnXyTw_6INeWHBwOyXvQDOKyi_EmGbOp-smQ/edit";
+
 /**
  * Estado inicial limpo (sem dados fictícios), mantendo apenas as categorias
- * padrão do orçamento (com valores zerados) e parâmetros macroeconômicos de referência.
+ * padrão do orçamento (com valores zerados), parâmetros macroeconômicos e o vínculo
+ * com a planilha Banco_Dados_FIN.
  */
 export function createInitialSeedState(): WealthState {
   const ym = currentMonthIso();
@@ -18,8 +25,8 @@ export function createInitialSeedState(): WealthState {
       ipcaMonth: 5,
       igpmAnnual: 3.9,
       igpmMonth: 7,
-      b3SheetApiUrl: "",
-      googleSpreadsheetUrl: "",
+      b3SheetApiUrl: DEFAULT_B3_SHEET_API_URL,
+      googleSpreadsheetUrl: DEFAULT_GOOGLE_SPREADSHEET_URL,
       supabaseUrl: "",
       supabaseAnonKey: "",
       githubToken: "",

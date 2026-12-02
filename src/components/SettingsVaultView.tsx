@@ -28,6 +28,8 @@ export function SettingsVaultView() {
     state,
     isSyncingSheet,
     isSyncingCloud,
+    sheetWriteReady,
+    refreshSheetWriteStatus,
     updateSettings,
     replaceFullState,
     resetToDemoSeed,
@@ -147,6 +149,21 @@ export function SettingsVaultView() {
               />
             </div>
 
+            <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+              <span className="font-medium text-slate-700">Status de Gravação na Planilha:</span>
+              {sheetWriteReady === true ? (
+                <span className="font-semibold text-emerald-700">
+                  Bidirecional Ativa (doGet + doPost v2.0)
+                </span>
+              ) : sheetWriteReady === false ? (
+                <span className="font-semibold text-amber-700">
+                  Somente Leitura — atualize o Apps Script abaixo
+                </span>
+              ) : (
+                <span className="text-slate-500">Verificando conexão...</span>
+              )}
+            </div>
+
             <div className="flex flex-wrap gap-2">
               <button
                 onClick={syncWithGoogleSheet}
@@ -154,21 +171,24 @@ export function SettingsVaultView() {
                 className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 text-white px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
               >
                 <RefreshCw className={`size-3.5 ${isSyncingSheet ? "animate-spin" : ""}`} />
-                Buscar Cotações da Planilha
+                Ler Cotações &amp; Ativos da Planilha
               </button>
               <button
-                onClick={pushAllTickersToGoogleSheet}
+                onClick={async () => {
+                  await refreshSheetWriteStatus();
+                  await pushAllTickersToGoogleSheet();
+                }}
                 disabled={isSyncingSheet}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-800 hover:bg-slate-100"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
               >
                 <FileSpreadsheet className="size-3.5" />
-                Enviar Ativos p/ Planilha
+                Alimentar Planilha (Ações, BDRs, Fundos &amp; RF)
               </button>
               <button
                 onClick={() => setShowScriptCode(!showScriptCode)}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-100 px-3.5 py-2 text-xs font-medium text-slate-700"
               >
-                {showScriptCode ? "Ocultar Código Apps Script" : "Ver Código Apps Script Pronto"}
+                {showScriptCode ? "Ocultar Código Apps Script" : "Ver Código Apps Script v2.0"}
               </button>
             </div>
 

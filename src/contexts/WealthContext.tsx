@@ -19,11 +19,24 @@ import type {
   WealthState,
 } from "../types/wealth";
 import { todayIso, uid } from "../lib/format";
-import { createInitialSeedState } from "../lib/seed";
 import {
+  createInitialSeedState,
+  DEFAULT_B3_SHEET_API_URL,
+  DEFAULT_GOOGLE_SPREADSHEET_URL,
+} from "../lib/seed";
+import {
+  checkSheetWriteCapability,
   fetchQuotesFromGoogleSheet,
+  inferVariableAssetType,
   pullFullStateFromGoogleSheet,
+  pushAllInvestmentsToGoogleSheet,
+  pushDividendToGoogleSheet,
+  pushFixedIncomeToGoogleSheet,
   pushFullStateToGoogleSheet,
+  pushFundToGoogleSheet,
+  pushRemoveFixedIncomeToSheet,
+  pushRemoveFundToSheet,
+  pushRemoveVariableAssetToSheet,
   pushTradeOrTickerToGoogleSheet,
 } from "../lib/google-sheets";
 import {
@@ -38,12 +51,14 @@ interface WealthContextValue {
   state: WealthState;
   isSyncingSheet: boolean;
   isSyncingCloud: boolean;
+  sheetWriteReady: boolean | null;
   lastSavedAt: string;
 
   // Settings & Full State
   updateSettings: (patch: Partial<AppSettings>) => void;
   replaceFullState: (newState: WealthState) => void;
   resetToDemoSeed: () => void;
+  refreshSheetWriteStatus: () => Promise<void>;
 
   // Accounts & Categories
   upsertAccount: (acc: Omit<BankAccount, "id"> & { id?: string }) => void;
@@ -132,6 +147,13 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       if (saved) {
         const parsed = JSON.parse(saved) as WealthState;
         if (parsed && parsed.settings && Array.isArray(parsed.variableAssets)) {
+          // Vincula automaticamente a planilha Banco_Dados_FIN caso os campos estivessem vazios
+          if (!parsed.settings.b3SheetApiUrl) {
+            parsed.settings.b3SheetApiUrl = DEFAULT_B3_SHEET_API_URL;
+          }
+          if (!parsed.settings.googleSpreadsheetUrl) {
+            parsed.settings.googleSpreadsheetUrl = DEFAULT_GOOGLE_SPREADSHEET_URL;
+          }
           // Corrige automaticamente títulos pré-fixados onde "15,15%" havia caído no fallback 100
           if (Array.isArray(parsed.fixedIncome)) {
             parsed.fixedIncome = parsed.fixedIncome.map((f) =>
@@ -151,9 +173,28 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
 
   const [isSyncingSheet, setIsSyncingSheet] = useState(false);
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+  const [sheetWriteReady, setSheetWriteReady] = useState<boolean | null>(null);
+  const assetSyncTimersRef = React.useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const [lastSavedAt, setLastSavedAt] = useState<string>(() =>
     new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }),
   );
+
+  const refreshSheetWriteStatus = React.useCallback(async () => {
+    if (!state.settings.b3SheetApiUrl) {
+      setSheetWriteReady(null);
+      return;
+    }
+    const cap = await checkSheetWriteCapability(state.settings.b3SheetApiUrl);
+    if (!cap.reachable) {
+      setSheetWriteReady(null);
+    } else {
+      setSheetWriteReady(cap.writable);
+    }
+  }, [state.settings.b3SheetApiUrl]);
+
+  useEffect(() => {
+    void refreshSheetWriteStatus();
+  }, [refreshSheetWriteStatus]);
 
   useEffect(() => {
     try {
@@ -316,12 +357,14 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     toast.success(`Fatura de ${monthYm} baixada como paga!`);
   };
 
-  // Variable Assets, Trades, Dividends & Google Sheets
+  // Variable Assets, Trades, Dividends & Google Sheets Bidirectional Sync
   const upsertVariableAsset = (
     asset: Omit<VariableAsset, "id" | "lastUpdated"> & { id?: string },
   ) => {
     const ticker = asset.ticker.trim().toUpperCase();
     const today = todayIso();
+    const apiUrl = state.settings.b3SheetApiUrl;
+
     setState((prev) => {
       const existing = prev.variableAssets.find(
         (a) => a.id === asset.id || a.ticker.toUpperCase() === ticker,
@@ -330,7 +373,9 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
         return {
           ...prev,
           variableAssets: prev.variableAssets.map((a) =>
-            a.id === existing.id ? { ...a, ...asset, id: existing.id, ticker, lastUpdated: today } : a,
+            a.id === existing.id
+              ? { ...a, ...asset, id: existing.id, ticker, lastUpdated: today }
+              : a,
           ),
         };
       }
@@ -342,13 +387,48 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
         ],
       };
     });
+
+    if (apiUrl) {
+      if (assetSyncTimersRef.current[ticker]) {
+        clearTimeout(assetSyncTimersRef.current[ticker]);
+      }
+      assetSyncTimersRef.current[ticker] = setTimeout(async () => {
+        const res = await pushTradeOrTickerToGoogleSheet(apiUrl, {
+          action: "upsertAsset",
+          ticker,
+          assetType: asset.type,
+          quantity: asset.quantity,
+          price: asset.currentPrice || asset.averagePrice,
+          newQuantity: asset.quantity,
+          averagePrice: asset.averagePrice,
+          segment: asset.segment,
+          pvp: asset.pvp,
+          vp:
+            asset.pvp && asset.pvp > 0 && asset.currentPrice > 0
+              ? Number((asset.currentPrice / asset.pvp).toFixed(2))
+              : null,
+          lastDividendPerShare: asset.lastDividendPerShare,
+        });
+        if (res.ok) setSheetWriteReady(true);
+        else if (res.needsScriptUpdate) setSheetWriteReady(false);
+      }, 850);
+    }
   };
 
   const removeVariableAsset = (id: string) => {
+    const target = state.variableAssets.find((a) => a.id === id);
     setState((prev) => ({
       ...prev,
       variableAssets: prev.variableAssets.filter((a) => a.id !== id),
     }));
+    if (target && state.settings.b3SheetApiUrl) {
+      void pushRemoveVariableAssetToSheet(state.settings.b3SheetApiUrl, target.ticker).then(
+        (res) => {
+          if (res.ok) setSheetWriteReady(true);
+          else if (res.needsScriptUpdate) setSheetWriteReady(false);
+        },
+      );
+    }
   };
 
   const recordTrade = async (
@@ -362,6 +442,15 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     const price = Number(trade.price) || 0;
     const fees = Number(trade.fees) || 0;
     const existing = state.variableAssets.find((a) => a.ticker.toUpperCase() === ticker);
+    const resolvedType =
+      trade.assetType === "Ação"
+        ? inferVariableAssetType(ticker, trade.segment)
+        : trade.assetType;
+    const resolvedSegment =
+      trade.segment && trade.segment !== "Geral B3"
+        ? trade.segment
+        : existing?.segment || (resolvedType === "BDR" ? "BDR / Internacional" : "Geral B3");
+    const resolvedPvp = trade.pvp ?? existing?.pvp ?? 1.0;
 
     const currentQty = existing ? existing.quantity : 0;
     const currentAvg = existing ? existing.averagePrice : 0;
@@ -379,19 +468,32 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     let synced = false;
     if (state.settings.b3SheetApiUrl) {
       const res = await pushTradeOrTickerToGoogleSheet(state.settings.b3SheetApiUrl, {
-        action: "upsert",
+        action: "upsertAsset",
+        isTrade: true,
         ticker,
+        assetType: resolvedType,
         side: trade.side,
         quantity: qty,
         price,
+        fees,
         tradeDate: trade.tradeDate,
         newQuantity: newQty,
+        averagePrice: Number(newAvg.toFixed(4)),
+        segment: resolvedSegment,
+        pvp: resolvedPvp,
+        vp:
+          resolvedPvp && resolvedPvp > 0 && price > 0
+            ? Number((price / resolvedPvp).toFixed(2))
+            : null,
+        lastDividendPerShare: existing?.lastDividendPerShare ?? 0,
       });
       synced = res.ok;
       if (res.ok) {
-        toast.success(`Ordem em ${ticker} sincronizada com a Planilha Google!`);
+        setSheetWriteReady(true);
+        toast.success(`Ordem em ${ticker} alimentada automaticamente na Planilha Google!`);
       } else {
-        toast.info(`Ordem salva localmente. (${res.message})`);
+        if (res.needsScriptUpdate) setSheetWriteReady(false);
+        toast.warning(`Salvo na aplicação. Para alimentar a planilha: ${res.message}`);
       }
     } else {
       toast.success(`Ordem de ${trade.side === "buy" ? "Compra" : "Venda"} em ${ticker} registrada!`);
@@ -405,6 +507,8 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
             a.id === found.id
               ? {
                   ...a,
+                  type: resolvedType,
+                  segment: resolvedSegment,
                   quantity: newQty,
                   averagePrice: Number(newAvg.toFixed(4)),
                   currentPrice: a.currentPrice > 0 ? a.currentPrice : price,
@@ -418,13 +522,13 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
               id: uid("va"),
               ticker,
               name: ticker,
-              type: trade.assetType,
-              segment: trade.segment || "Geral B3",
+              type: resolvedType,
+              segment: resolvedSegment,
               quantity: newQty,
               averagePrice: Number(newAvg.toFixed(4)),
               currentPrice: price,
               dayChangePct: 0,
-              pvp: trade.pvp ?? 1.0,
+              pvp: resolvedPvp,
               lastDividendPerShare: 0,
               targetShares: null,
               lastUpdated: today,
@@ -434,7 +538,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
       const newTrade: AssetTrade = {
         id: uid("tr"),
         ticker,
-        assetType: trade.assetType,
+        assetType: resolvedType,
         side: trade.side,
         quantity: qty,
         price,
@@ -465,7 +569,6 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     setState((prev) => {
       const nextAssets = prev.variableAssets.map((a) => {
         if (a.ticker.toUpperCase() !== ticker) return a;
-        // Apenas atualiza o valor oficial por cota se o usuário informou explicitamente o valor por cota
         const perShare =
           div.perShare && div.perShare > 0 ? div.perShare : a.lastDividendPerShare;
         return {
@@ -492,7 +595,20 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
         transactions: [incomeTx, ...prev.transactions],
       };
     });
-    toast.success(`Provento de ${ticker} registrado e somado às receitas!`);
+
+    if (state.settings.b3SheetApiUrl) {
+      void pushDividendToGoogleSheet(state.settings.b3SheetApiUrl, newDiv).then((res) => {
+        if (res.ok) {
+          setSheetWriteReady(true);
+          toast.success(`Provento de ${ticker} registrado no site e alimentado na Planilha Google!`);
+        } else {
+          if (res.needsScriptUpdate) setSheetWriteReady(false);
+          toast.success(`Provento de ${ticker} registrado e somado às receitas!`);
+        }
+      });
+    } else {
+      toast.success(`Provento de ${ticker} registrado e somado às receitas!`);
+    }
   };
 
   const removeDividend = (id: string) => {
@@ -570,8 +686,13 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
           seen.add(k);
           return {
             ...asset,
+            type: inferVariableAssetType(k, row.segment || asset.segment),
             currentPrice: row.price > 0 ? row.price : asset.currentPrice,
-            quantity: row.quantity !== null && row.quantity > 0 ? row.quantity : asset.quantity,
+            averagePrice:
+              row.averagePrice !== null && row.averagePrice > 0
+                ? row.averagePrice
+                : asset.averagePrice,
+            quantity: row.quantity !== null && row.quantity >= 0 ? row.quantity : asset.quantity,
             pvp: row.pvp !== null ? row.pvp : asset.pvp,
             segment: row.segment || asset.segment,
             lastDividendPerShare:
@@ -582,7 +703,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
           };
         });
 
-        // Also import new tickers from the sheet that were not in variableAssets yet
+        // Importa ativos da planilha que ainda não existiam na aplicação (preservando Preço Médio e BDRs!)
         const added: VariableAsset[] = [];
         for (const row of res.rows) {
           const k = row.ticker.toUpperCase();
@@ -591,10 +712,11 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
               id: uid("va"),
               ticker: k,
               name: k,
-              type: k.endsWith("11") ? "FII" : "Ação",
+              type: inferVariableAssetType(k, row.segment),
               segment: row.segment || "Planilha Google",
               quantity: row.quantity ?? 0,
-              averagePrice: row.price,
+              averagePrice:
+                row.averagePrice !== null && row.averagePrice > 0 ? row.averagePrice : row.price,
               currentPrice: row.price,
               dayChangePct: row.dayChangePct ?? 0,
               pvp: row.pvp,
@@ -605,12 +727,72 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
+        // Importa ou atualiza Fundos da aba FUNDOS se retornados pela planilha
+        let nextFunds = [...prev.funds];
+        for (const sf of res.funds) {
+          const idx = nextFunds.findIndex(
+            (f) =>
+              (sf.id && f.id === sf.id) || f.name.trim().toLowerCase() === sf.name.toLowerCase(),
+          );
+          if (idx >= 0) {
+            nextFunds[idx] = {
+              ...nextFunds[idx],
+              investedAmount: sf.investedAmount,
+              currentValue: sf.currentValue,
+              lastUpdated: sf.lastUpdated || today,
+            };
+          } else {
+            nextFunds.push({
+              id: sf.id || uid("fund"),
+              name: sf.name,
+              institution: sf.institution,
+              type: sf.type,
+              investedAmount: sf.investedAmount,
+              currentValue: sf.currentValue,
+              lastUpdated: sf.lastUpdated || today,
+              valueHistory: [{ date: today, value: sf.currentValue }],
+            });
+          }
+        }
+
+        // Importa ou atualiza Renda Fixa da aba RENDA_FIXA se retornada pela planilha
+        let nextFixed = [...prev.fixedIncome];
+        for (const sfx of res.fixedIncome) {
+          const idx = nextFixed.findIndex(
+            (fx) =>
+              (sfx.id && fx.id === sfx.id) ||
+              fx.title.trim().toLowerCase() === sfx.title.toLowerCase(),
+          );
+          if (idx === -1) {
+            nextFixed.push({
+              id: sfx.id || uid("fix"),
+              title: sfx.title,
+              institution: sfx.institution,
+              type: sfx.type,
+              rateType: sfx.rateType,
+              rateValue: sfx.rateValue,
+              principal: sfx.principal,
+              applicationDate: sfx.applicationDate || today,
+              maturityDate:
+                sfx.maturityDate && sfx.maturityDate !== "Liquidez Diária"
+                  ? sfx.maturityDate
+                  : null,
+              noMaturity: !sfx.maturityDate || sfx.maturityDate === "Liquidez Diária",
+              taxExempt: sfx.taxExempt,
+              coupons: [],
+            });
+          }
+        }
+
         return {
           ...prev,
           variableAssets: [...updated, ...added],
+          funds: nextFunds,
+          fixedIncome: nextFixed,
         };
       });
 
+      void refreshSheetWriteStatus();
       toast.success(res.message);
     } finally {
       setIsSyncingSheet(false);
@@ -624,42 +806,66 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     }
     setIsSyncingSheet(true);
     try {
-      let okCount = 0;
-      for (const asset of state.variableAssets) {
-        const res = await pushTradeOrTickerToGoogleSheet(state.settings.b3SheetApiUrl, {
-          action: "upsert",
-          ticker: asset.ticker,
-          side: "buy",
-          quantity: asset.quantity,
-          price: asset.averagePrice,
-          tradeDate: todayIso(),
-          newQuantity: asset.quantity,
-        });
-        if (res.ok) okCount++;
+      const res = await pushAllInvestmentsToGoogleSheet(state.settings.b3SheetApiUrl, {
+        variableAssets: state.variableAssets,
+        funds: state.funds,
+        fixedIncome: state.fixedIncome,
+        dividends: state.dividends,
+        trades: state.trades,
+      });
+      if (res.ok) {
+        setSheetWriteReady(true);
+        toast.success(
+          `Carteira completa alimentada na Planilha Google (${state.variableAssets.length} ações/FIIs/BDRs, ${state.funds.length} fundos e ${state.fixedIncome.length} renda fixa)!`,
+        );
+      } else {
+        if (res.needsScriptUpdate) setSheetWriteReady(false);
+        toast.error(res.message);
       }
-      toast.success(`${okCount} ativo(s) enviados para a Planilha Google!`);
     } finally {
       setIsSyncingSheet(false);
     }
   };
 
-  // Fixed Income & Funds
+  // Fixed Income & Funds (com alimentação automática nas abas RENDA_FIXA e FUNDOS da planilha!)
   const upsertFixedIncome = (asset: Omit<FixedIncomeAsset, "id"> & { id?: string }) => {
+    const id = asset.id || uid("fix");
+    const savedObj: FixedIncomeAsset = { ...asset, id };
     setState((prev) => {
-      const id = asset.id || uid("fix");
       const exists = prev.fixedIncome.some((f) => f.id === id);
       const next = exists
-        ? prev.fixedIncome.map((f) => (f.id === id ? { ...asset, id } : f))
-        : [...prev.fixedIncome, { ...asset, id }];
+        ? prev.fixedIncome.map((f) => (f.id === id ? savedObj : f))
+        : [...prev.fixedIncome, savedObj];
       return { ...prev, fixedIncome: next };
     });
+
+    if (state.settings.b3SheetApiUrl) {
+      void pushFixedIncomeToGoogleSheet(state.settings.b3SheetApiUrl, savedObj).then((res) => {
+        if (res.ok) {
+          setSheetWriteReady(true);
+          toast.success(`"${savedObj.title}" alimentado na aba RENDA_FIXA da Planilha Google!`);
+        } else if (res.needsScriptUpdate) {
+          setSheetWriteReady(false);
+          toast.warning(`Salvo no site. Para gravar na planilha: ${res.message}`);
+        }
+      });
+    }
   };
 
   const removeFixedIncome = (id: string) => {
+    const target = state.fixedIncome.find((f) => f.id === id);
     setState((prev) => ({
       ...prev,
       fixedIncome: prev.fixedIncome.filter((f) => f.id !== id),
     }));
+    if (target && state.settings.b3SheetApiUrl) {
+      void pushRemoveFixedIncomeToSheet(state.settings.b3SheetApiUrl, id, target.title).then(
+        (res) => {
+          if (res.ok) setSheetWriteReady(true);
+          else if (res.needsScriptUpdate) setSheetWriteReady(false);
+        },
+      );
+    }
   };
 
   const addFixedCoupon = (
@@ -687,42 +893,51 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
 
   const upsertFund = (fund: Omit<InvestmentFund, "id" | "lastUpdated"> & { id?: string }) => {
     const today = todayIso();
+    const id = fund.id || uid("fund");
+    const existing = state.funds.find((f) => f.id === id);
+    const savedFund: InvestmentFund = {
+      ...fund,
+      id,
+      lastUpdated: today,
+      valueHistory: [
+        ...(existing?.valueHistory || []),
+        { date: today, value: fund.currentValue },
+      ],
+    };
+
     setState((prev) => {
-      const id = fund.id || uid("fund");
       const exists = prev.funds.some((f) => f.id === id);
       const next = exists
-        ? prev.funds.map((f) =>
-            f.id === id
-              ? {
-                  ...f,
-                  ...fund,
-                  id,
-                  lastUpdated: today,
-                  valueHistory: [
-                    ...(f.valueHistory || []),
-                    { date: today, value: fund.currentValue },
-                  ],
-                }
-              : f,
-          )
-        : [
-            ...prev.funds,
-            {
-              ...fund,
-              id,
-              lastUpdated: today,
-              valueHistory: [{ date: today, value: fund.currentValue }],
-            },
-          ];
+        ? prev.funds.map((f) => (f.id === id ? savedFund : f))
+        : [...prev.funds, savedFund];
       return { ...prev, funds: next };
     });
+
+    if (state.settings.b3SheetApiUrl) {
+      void pushFundToGoogleSheet(state.settings.b3SheetApiUrl, savedFund).then((res) => {
+        if (res.ok) {
+          setSheetWriteReady(true);
+          toast.success(`Fundo "${savedFund.name}" alimentado na aba FUNDOS da Planilha Google!`);
+        } else if (res.needsScriptUpdate) {
+          setSheetWriteReady(false);
+          toast.warning(`Fundo salvo no site. Para alimentar a planilha: ${res.message}`);
+        }
+      });
+    }
   };
 
   const removeFund = (id: string) => {
+    const target = state.funds.find((f) => f.id === id);
     setState((prev) => ({
       ...prev,
       funds: prev.funds.filter((f) => f.id !== id),
     }));
+    if (target && state.settings.b3SheetApiUrl) {
+      void pushRemoveFundToSheet(state.settings.b3SheetApiUrl, id, target.name).then((res) => {
+        if (res.ok) setSheetWriteReady(true);
+        else if (res.needsScriptUpdate) setSheetWriteReady(false);
+      });
+    }
   };
 
   // Debts, Installments & Prepayments
@@ -1092,8 +1307,13 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     setIsSyncingSheet(true);
     try {
       const res = await pushFullStateToGoogleSheet(state.settings.b3SheetApiUrl, state);
-      if (res.ok) toast.success(res.message);
-      else toast.error(res.message);
+      if (res.ok) {
+        setSheetWriteReady(true);
+        toast.success(res.message);
+      } else {
+        if (res.needsScriptUpdate) setSheetWriteReady(false);
+        toast.error(res.message);
+      }
     } finally {
       setIsSyncingSheet(false);
     }
@@ -1122,10 +1342,12 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
         state,
         isSyncingSheet,
         isSyncingCloud,
+        sheetWriteReady,
         lastSavedAt,
         updateSettings,
         replaceFullState,
         resetToDemoSeed,
+        refreshSheetWriteStatus,
         upsertAccount,
         removeAccount,
         upsertCategory,
