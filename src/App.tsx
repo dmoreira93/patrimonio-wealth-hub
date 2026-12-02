@@ -351,7 +351,7 @@ function MainWorkspace({
             className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 shadow-2xs transition hover:border-slate-300 hover:bg-slate-50"
           >
             <RefreshCw className={`size-3.5 ${isSyncingSheet ? "animate-spin" : ""}`} />
-            Atualizar GOOGLEFINANCE
+            Sincronizar Planilha (Enviar &amp; Ler)
           </button>
         </div>
       </aside>

@@ -241,6 +241,7 @@ export async function checkSheetWriteCapability(apiUrl: string): Promise<{
 
 export async function fetchQuotesFromGoogleSheet(apiUrl: string): Promise<{
   ok: boolean;
+  needsScriptUpdate?: boolean;
   rows: SheetRowNormalized[];
   funds: SheetFundNormalized[];
   fixedIncome: SheetFixedNormalized[];
@@ -269,13 +270,29 @@ export async function fetchQuotesFromGoogleSheet(apiUrl: string): Promise<{
     }
     const text = await res.text();
     const json = JSON.parse(text);
+
+    // Se retornou `[]` puro (sem `hasDoPost: true`), é o script v1.0 lendo a aba `Inicial` em vez de `CARTEIRA`!
+    if (Array.isArray(json) && json.length === 0) {
+      return {
+        ok: false,
+        needsScriptUpdate: true,
+        rows: [],
+        funds: [],
+        fixedIncome: [],
+        message:
+          "Sua planilha está com o Apps Script v1.0 antigo (lendo a aba Inicial vazia em vez de CARTEIRA/FUNDOS). Cole o Código v2.0 em Extensões > Apps Script!",
+      };
+    }
+
     const parsed = normalizeSheetPayload(json);
+    const isV2 = !Array.isArray(json) && Boolean(json && json.hasDoPost === true);
     const extras =
       parsed.funds.length + parsed.fixedIncome.length > 0
         ? ` (+ ${parsed.funds.length} fundo(s) e ${parsed.fixedIncome.length} renda fixa)`
         : "";
     return {
       ok: true,
+      needsScriptUpdate: !isV2,
       rows: parsed.rows,
       funds: parsed.funds,
       fixedIncome: parsed.fixedIncome,
@@ -316,13 +333,13 @@ async function postToGoogleSheet(
       headers: { "Content-Type": "text/plain;charset=utf-8" },
       body: JSON.stringify(payload),
     });
-    const text = (await res.text()).slice(0, 400);
+    const text = (await res.text()).slice(0, 600);
     if (/doPost|not (supported|found)|Script function/i.test(text)) {
       return {
         ok: false,
         needsScriptUpdate: true,
         message:
-          "Sua planilha ainda está com o script somente-leitura (sem doPost). Clique em 'Ativar Gravação na Planilha' para copiar o código atualizado!",
+          "Sua planilha ainda está sem o doPost v2.0. Cole o Código v2.0 em Extensões > Apps Script e gere Nova Versão!",
       };
     }
     if (!res.ok) {
@@ -331,17 +348,42 @@ async function postToGoogleSheet(
         message: `Planilha recusou gravação (${res.status}).`,
       };
     }
+
+    // Valida o JSON retornado pelo Apps Script (o script antigo v1.0 retornava HTTP 200 com {"ok":false,"error":"Ticker vazio"})
+    try {
+      const parsedJson = JSON.parse(text);
+      if (parsedJson && parsedJson.ok === false) {
+        const errStr = String(parsedJson.error || "");
+        const isOldV1 = /Ticker vazio|desconhecida/i.test(errStr);
+        return {
+          ok: false,
+          needsScriptUpdate: isOldV1,
+          message: isOldV1
+            ? "Sua planilha ainda está rodando o script v1.0 antigo (que apontava para a aba Inicial e não grava Fundos/Lote). Substitua pelo Código v2.0 em Extensões > Apps Script > Gerenciar implantações > Nova versão!"
+            : `Planilha retornou erro: ${errStr}`,
+        };
+      }
+    } catch {
+      // Se retornou HTML inesperado (ex: página de login/erro do Google), avisa claramente
+      if (text.trim().startsWith("<")) {
+        return {
+          ok: false,
+          needsScriptUpdate: true,
+          message:
+            "O Apps Script retornou uma página HTML em vez de gravar. Verifique em Implantar > Gerenciar implantações se 'Quem pode acessar' está como 'Qualquer pessoa' e Versão 'Nova versão'.",
+        };
+      }
+    }
+
     return { ok: true, message: "Alimentado automaticamente na Planilha Google!" };
   } catch (err) {
-    // Quando o Apps Script não possui `doPost`, o Google retorna HTML de erro sem cabeçalho CORS,
-    // gerando TypeError: Failed to fetch no navegador. Verificamos via GET se a planilha está online:
     const cap = await checkSheetWriteCapability(apiUrl);
     if (cap.reachable && !cap.writable) {
       return {
         ok: false,
         needsScriptUpdate: true,
         message:
-          "Falta atualizar o Apps Script da planilha com a função doPost para gravar novos ativos/fundos automaticamente.",
+          "Atualize o Apps Script da planilha para a versão v2.0 em Extensões > Apps Script > Gerenciar implantações > Nova versão.",
       };
     }
     return {
@@ -637,7 +679,7 @@ function upsertCarteiraRow_(ss, item) {
     var r = Math.max(2, lastRow + 1);
     sh.getRange(r, 1).setValue(ticker);
     sh.getRange(r, 2).setValue(qty);
-    // Suporta Ações, FIIs, ETFs e BDRs (ex: NVDC34, AAPL34) via BVMF: com fallback automático
+    // Suporta Ações, FIIs, ETFs e BDRs (ex: NVDC34, BABA34) via BVMF: com fallback automático
     sh.getRange(r, 3).setFormula('=IFERROR(GOOGLEFINANCE("BVMF:"&A' + r + '); IFERROR(GOOGLEFINANCE(A' + r + '); ' + String(fallbackPrice).replace(".", ",") + '))');
     sh.getRange(r, 4).setValue(vpVal > 0 ? vpVal : 0);
     sh.getRange(r, 5).setFormula('=IF(OR(D' + r + '=""; D' + r + '=0); 0; C' + r + ' / IF(ISNUMBER(D' + r + '); D' + r + '; VALUE(SUBSTITUTE(D' + r + '; "."; ","))))');
@@ -649,6 +691,9 @@ function upsertCarteiraRow_(ss, item) {
     sh.getRange(r, 11).setFormula('=(B' + r + ' * C' + r + ') / SUMPRODUCT(B$2:B$200; C$2:C$200)');
     sh.getRange(r, 12).setFormula('=IF(OR(M' + r + '=""; M' + r + '=0); 0; G' + r + '/M' + r + ')');
     sh.getRange(r, 13).setValue(avgPrice > 0 ? Number(avgPrice.toFixed(4)) : fallbackPrice);
+    if (r > 2) {
+      sh.getRange(r - 1, 1, 1, 13).copyTo(sh.getRange(r, 1, 1, 13), SpreadsheetApp.CopyPasteType.PASTE_FORMAT, false);
+    }
   } else {
     if (!isNaN(qty)) sh.getRange(foundRow, 2).setValue(qty);
     if (avgPrice > 0) sh.getRange(foundRow, 13).setValue(Number(avgPrice.toFixed(4)));

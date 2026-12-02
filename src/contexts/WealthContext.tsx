@@ -668,10 +668,42 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
   const syncWithGoogleSheet = async () => {
     setIsSyncingSheet(true);
     try {
-      const res = await fetchQuotesFromGoogleSheet(state.settings.b3SheetApiUrl);
+      const apiUrl = state.settings.b3SheetApiUrl;
+      const hasLocalItems =
+        state.variableAssets.length > 0 ||
+        state.funds.length > 0 ||
+        state.fixedIncome.length > 0;
+
+      // Passo 1 (Ida: Site -> Planilha): Alimenta a planilha com novos ativos, BDRs, Fundos e Renda Fixa
+      let pushWarning: string | null = null;
+      if (apiUrl && hasLocalItems) {
+        const pushRes = await pushAllInvestmentsToGoogleSheet(apiUrl, {
+          variableAssets: state.variableAssets,
+          funds: state.funds,
+          fixedIncome: state.fixedIncome,
+          dividends: state.dividends,
+          trades: state.trades,
+        });
+        if (pushRes.ok) {
+          setSheetWriteReady(true);
+        } else {
+          if (pushRes.needsScriptUpdate) setSheetWriteReady(false);
+          pushWarning = pushRes.message;
+        }
+      }
+
+      // Passo 2 (Volta: Planilha -> Site): Busca cotações GOOGLEFINANCE, P/VP e ativos da planilha
+      const res = await fetchQuotesFromGoogleSheet(apiUrl);
       if (!res.ok) {
-        toast.error(res.message);
+        if (res.needsScriptUpdate) setSheetWriteReady(false);
+        toast.error(pushWarning || res.message);
         return;
+      }
+
+      if (res.needsScriptUpdate) {
+        setSheetWriteReady(false);
+      } else {
+        setSheetWriteReady(true);
       }
 
       const today = todayIso();
@@ -792,8 +824,11 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
         };
       });
 
-      void refreshSheetWriteStatus();
-      toast.success(res.message);
+      if (pushWarning) {
+        toast.warning(`Cotações lidas, mas falta atualizar o script p/ v2.0: ${pushWarning}`);
+      } else {
+        toast.success(`Sincronização 2 vias concluída: ${res.message}`);
+      }
     } finally {
       setIsSyncingSheet(false);
     }
