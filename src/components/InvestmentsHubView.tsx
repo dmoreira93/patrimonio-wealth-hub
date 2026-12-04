@@ -265,6 +265,7 @@ export function InvestmentsHubView() {
   }, [enrichedVariable, state.dividends, tradeStatsMap, evaluatedFixed, state.funds]);
 
   // 3.1 Demonstrativo Anual de Dividendos/JCP (Mês a Mês: Realizado vs. Expectativa)
+  const [reinvestMagicInTable, setReinvestMagicInTable] = useState<boolean>(false);
   const annualDividendMatrix = useMemo(() => {
     const curDate = new Date();
     const curY = curDate.getFullYear();
@@ -275,7 +276,31 @@ export function InvestmentsHubView() {
       .filter((a) => a.quantity > 0 || a.dividendsReceived > 0)
       .map((asset) => {
         const ticker = asset.ticker.trim().toUpperCase();
-        const monthlyExpected = asset.quantity * asset.lastDividendPerShare;
+        const monthlyExpected = asset.isMonthlyPayer
+          ? asset.quantity * asset.lastDividendPerShare
+          : 0;
+        const canReinvest =
+          reinvestMagicInTable &&
+          asset.isMonthlyPayer &&
+          asset.currentPrice > 0 &&
+          asset.lastDividendPerShare > 0 &&
+          asset.quantity > 0;
+        let simShares = asset.quantity;
+        let simCash = 0;
+        // avança do mês atual até o ano exibido para carregar as cotas acumuladas
+        const stepToYear = (y: number, m: number) => (y - curY) * 12 + (m - curM);
+        if (canReinvest && dividendYear > curY) {
+          for (let k = 0; k < stepToYear(dividendYear, 1); k++) {
+            const payout = simShares * asset.lastDividendPerShare;
+            if (simShares >= asset.magicNumber) {
+              simCash += payout;
+              const b = Math.floor(simCash / asset.currentPrice);
+              simShares += b;
+              simCash -= b * asset.currentPrice;
+            }
+          }
+        }
+        let extraSharesYear = 0;
 
         const months = Array.from({ length: 12 }, (_, idx) => {
           const m = idx + 1;
@@ -291,13 +316,26 @@ export function InvestmentsHubView() {
           const isFutureOrCurrentMonth =
             dividendYear > curY || (dividendYear === curY && m >= curM);
 
+          const monthProjection = canReinvest
+            ? simShares * asset.lastDividendPerShare
+            : monthlyExpected;
           const projected =
-            receivedInMonth === 0 && isFutureOrCurrentMonth ? monthlyExpected : 0;
+            receivedInMonth === 0 && isFutureOrCurrentMonth ? monthProjection : 0;
+
+          let bought = 0;
+          if (canReinvest && isFutureOrCurrentMonth && simShares >= asset.magicNumber) {
+            simCash += monthProjection;
+            bought = Math.floor(simCash / asset.currentPrice);
+            simShares += bought;
+            simCash -= bought * asset.currentPrice;
+            extraSharesYear += bought;
+          }
 
           return {
             month: m,
             received: receivedInMonth,
             projected,
+            bought,
             effective: receivedInMonth > 0 ? receivedInMonth : projected,
             isProjected: receivedInMonth === 0 && projected > 0,
           };
@@ -312,6 +350,7 @@ export function InvestmentsHubView() {
           months,
           totalReceivedYear,
           totalExpectedYear,
+          extraSharesYear,
         };
       });
 
@@ -337,7 +376,7 @@ export function InvestmentsHubView() {
       grandTotalReceived,
       grandTotalExpected,
     };
-  }, [enrichedVariable, state.dividends, dividendYear]);
+  }, [enrichedVariable, state.dividends, dividendYear, reinvestMagicInTable]);
 
   // 3.2 Simulador de Reinvestimento Bola de Neve (Meses Posteriores)
   const snowballSimulation = useMemo(
@@ -2078,6 +2117,33 @@ export function InvestmentsHubView() {
             title={`Quadro Demonstrativo Anual de Proventos (${dividendYear}) — Mês a Mês`}
             subtitle="Valores em verde escuro são proventos já recebidos; valores em itálico são a expectativa para os próximos meses (Qtd Atual × R$/Cota). Você pode buscar o R$/Cota na internet ou digitar diretamente na coluna R$/Cota."
             actions={
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={reinvestMagicInTable}
+                  onClick={() => setReinvestMagicInTable((v) => !v)}
+                  className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                    reinvestMagicInTable
+                      ? "border-emerald-600 bg-emerald-50 text-emerald-700"
+                      : "border-slate-200 bg-white text-slate-600"
+                  }`}
+                >
+                  <span
+                    className={`relative inline-block h-4 w-7 rounded-full transition ${
+                      reinvestMagicInTable ? "bg-emerald-600" : "bg-slate-300"
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 size-3 rounded-full bg-white transition-all ${
+                        reinvestMagicInTable ? "left-3.5" : "left-0.5"
+                      }`}
+                    />
+                  </span>
+                  Reaplicar Nº Mágico: {reinvestMagicInTable ? "Ativado" : "Desativado"}
+                  {reinvestMagicInTable &&
+                    ` (+${annualDividendMatrix.rowsByTicker.reduce((s, r) => s + r.extraSharesYear, 0)} cotas em ${dividendYear})`}
+                </button>
               <button
                 onClick={() => fetchDividendsPerShareFromWeb()}
                 disabled={isSyncingSheet}
@@ -2086,6 +2152,7 @@ export function InvestmentsHubView() {
                 <Globe className={`size-3.5 ${isSyncingSheet ? "animate-spin" : ""}`} />
                 Buscar Dividendos/Cota na Internet (B3)
               </button>
+              </div>
             }
           >
             {annualDividendMatrix.rowsByTicker.length === 0 ? (
@@ -2117,6 +2184,30 @@ export function InvestmentsHubView() {
                             <span className="text-[10px] text-slate-500">
                               ({row.asset.quantity}c)
                             </span>
+                            <button
+                              type="button"
+                              title="Clique para alternar Mensal / Trimestral"
+                              onClick={() => {
+                                const raw = state.variableAssets.find((a) => a.id === row.asset.id);
+                                if (!raw) return;
+                                upsertVariableAsset({
+                                  ...raw,
+                                  dividendFrequency: row.asset.isMonthlyPayer ? "quarterly" : "monthly",
+                                });
+                              }}
+                              className={`rounded-full px-1.5 py-0.5 text-[9px] font-semibold ${
+                                row.asset.isMonthlyPayer
+                                  ? "bg-emerald-100 text-emerald-700"
+                                  : "bg-slate-100 text-slate-500"
+                              }`}
+                            >
+                              {row.asset.isMonthlyPayer ? "Mensal" : "Trimestral"}
+                            </button>
+                            {row.extraSharesYear > 0 && (
+                              <span className="text-[10px] font-semibold text-emerald-700">
+                                +{row.extraSharesYear}c
+                              </span>
+                            )}
                           </div>
                         </td>
                         <td className="py-2.5 pr-3 text-right">

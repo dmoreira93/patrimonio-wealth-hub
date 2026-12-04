@@ -313,7 +313,19 @@ export function computeStatsFromTrades(trades: AssetTrade[]): Map<string, Ticker
   return map;
 }
 
+const MONTHLY_STOCK_TICKERS = new Set(["ITUB3","ITUB4","BBDC3","BBDC4","BRSR6","JHSF3","BNBR3"]);
+
+export function inferDividendFrequency(
+  asset: Pick<VariableAsset, "ticker" | "type" | "dividendFrequency">,
+): "monthly" | "quarterly" | "semiannual" | "irregular" {
+  if (asset.dividendFrequency) return asset.dividendFrequency;
+  const t = asset.ticker.trim().toUpperCase();
+  if (asset.type === "FII" || MONTHLY_STOCK_TICKERS.has(t)) return "monthly";
+  return "quarterly";
+}
+
 export interface EnrichedVariableAsset extends VariableAsset {
+  isMonthlyPayer: boolean;
   investedTotal: number;
   marketValue: number;
   capitalGain: number;
@@ -376,7 +388,8 @@ export function enrichVariableAssets(
     const magicMissingCost = magicMissingShares * price;
     const magicProgressPct =
       magicNumber > 0 ? Math.min(100, (qty / magicNumber) * 100) : 0;
-    const estimatedMonthlyPassiveIncome = qty * lastDiv;
+    const isMonthlyPayer = inferDividendFrequency(a) === "monthly";
+    const estimatedMonthlyPassiveIncome = isMonthlyPayer ? qty * lastDiv : 0;
 
     return {
       ...a,
@@ -395,6 +408,7 @@ export function enrichVariableAssets(
       magicMissingCost,
       magicProgressPct,
       estimatedMonthlyPassiveIncome,
+      isMonthlyPayer,
       buyScore: 0,
     };
   });
@@ -441,7 +455,7 @@ export function simulateDividendSnowball(
   }[];
 } {
   const active = enrichedAssets.filter(
-    (a) => a.quantity > 0 && a.currentPrice > 0 && a.lastDividendPerShare > 0,
+    (a) => a.isMonthlyPayer && a.quantity > 0 && a.currentPrice > 0 && a.lastDividendPerShare > 0,
   );
 
   const baseMonthlyIncome = active.reduce(
@@ -536,7 +550,7 @@ export function buildUpcomingDividendsSchedule(
   const sortedDivs = [...dividends].sort((a, b) => b.payDate.localeCompare(a.payDate));
 
   return enrichedAssets
-    .filter((a) => a.quantity > 0)
+    .filter((a) => a.quantity > 0 && a.isMonthlyPayer)
     .map((asset) => {
       const t = asset.ticker.trim().toUpperCase();
       const history = sortedDivs.filter((d) => d.ticker.trim().toUpperCase() === t);

@@ -118,7 +118,10 @@ export interface Transaction {
 
 export type VariableAssetType = "Ação" | "FII" | "ETF" | "BDR" | "Cripto";
 
+export type DividendFrequency = "monthly" | "quarterly" | "semiannual" | "irregular";
+
 export interface VariableAsset {
+  dividendFrequency?: DividendFrequency;
   id: string;
   ticker: string;
   name: string;
