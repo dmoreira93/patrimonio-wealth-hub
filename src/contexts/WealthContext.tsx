@@ -374,7 +374,14 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
           ...prev,
           variableAssets: prev.variableAssets.map((a) =>
             a.id === existing.id
-              ? { ...a, ...asset, id: existing.id, ticker, lastUpdated: today }
+              ? {
+                  ...a,
+                  ...asset,
+                  id: existing.id,
+                  ticker,
+                  createdAt: a.createdAt || a.lastUpdated || today,
+                  lastUpdated: today,
+                }
               : a,
           ),
         };
@@ -383,7 +390,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         variableAssets: [
           ...prev.variableAssets,
-          { ...asset, id: uid("va"), ticker, lastUpdated: today },
+          { ...asset, id: uid("va"), ticker, createdAt: asset.createdAt || today, lastUpdated: today },
         ],
       };
     });
@@ -503,19 +510,24 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
     setState((prev) => {
       const found = prev.variableAssets.find((a) => a.ticker.toUpperCase() === ticker);
       const nextAssets = found
-        ? prev.variableAssets.map((a) =>
-            a.id === found.id
-              ? {
-                  ...a,
-                  type: resolvedType,
-                  segment: resolvedSegment,
-                  quantity: newQty,
-                  averagePrice: Number(newAvg.toFixed(4)),
-                  currentPrice: a.currentPrice > 0 ? a.currentPrice : price,
-                  lastUpdated: today,
-                }
-              : a,
-          )
+        ? prev.variableAssets.map((a) => {
+            if (a.id !== found.id) return a;
+            const existingCreated = a.createdAt || a.lastUpdated || trade.tradeDate || today;
+            const resolvedCreated =
+              trade.tradeDate && trade.tradeDate < existingCreated
+                ? trade.tradeDate
+                : existingCreated;
+            return {
+              ...a,
+              type: resolvedType,
+              segment: resolvedSegment,
+              quantity: newQty,
+              averagePrice: Number(newAvg.toFixed(4)),
+              currentPrice: a.currentPrice > 0 ? a.currentPrice : price,
+              createdAt: resolvedCreated,
+              lastUpdated: today,
+            };
+          })
         : [
             ...prev.variableAssets,
             {
@@ -531,6 +543,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
               pvp: resolvedPvp,
               lastDividendPerShare: 0,
               targetShares: null,
+              createdAt: trade.tradeDate || today,
               lastUpdated: today,
             },
           ];
@@ -652,6 +665,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
               found.marketPrice && found.marketPrice > 0 && asset.currentPrice <= 0
                 ? found.marketPrice
                 : asset.currentPrice,
+            createdAt: asset.createdAt || asset.lastUpdated || today,
             lastUpdated: today,
           };
         }),
@@ -731,6 +745,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
               row.lastDividend !== null ? row.lastDividend : asset.lastDividendPerShare,
             targetShares: row.targetShares !== null ? row.targetShares : asset.targetShares,
             dayChangePct: row.dayChangePct !== null ? row.dayChangePct : asset.dayChangePct,
+            createdAt: asset.createdAt || asset.lastUpdated || today,
             lastUpdated: today,
           };
         });
@@ -754,6 +769,7 @@ export function WealthProvider({ children }: { children: React.ReactNode }) {
               pvp: row.pvp,
               lastDividendPerShare: row.lastDividend ?? 0,
               targetShares: row.targetShares,
+              createdAt: today,
               lastUpdated: today,
             });
           }

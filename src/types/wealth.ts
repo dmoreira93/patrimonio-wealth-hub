@@ -134,6 +134,7 @@ export interface VariableAsset {
   pvp: number | null;
   lastDividendPerShare: number;
   targetShares: number | null;
+  createdAt?: string; // YYYY-MM-DD (data em que o ativo entrou pela 1ª vez na aplicação)
   lastUpdated: string; // YYYY-MM-DD
 }
 

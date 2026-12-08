@@ -30,7 +30,9 @@ import {
   BarChart,
   CartesianGrid,
   Cell,
+  ComposedChart,
   Legend,
+  Line,
   Pie,
   PieChart,
   ResponsiveContainer,
@@ -48,12 +50,14 @@ import {
   brl,
   compactBrl,
   formatDate,
+  MONTHS_FULL,
   MONTHS_SHORT,
   parseFlexibleNumber,
   pct,
   todayIso,
 } from "../lib/format";
 import {
+  buildMonthlyAssetEvolution,
   buildUpcomingDividendsSchedule,
   buildWealthPerspective,
   computeStatsFromTrades,
@@ -79,9 +83,17 @@ import type {
   VariableAssetType,
 } from "../types/wealth";
 
-type InvestSubTab = "overview" | "variable" | "dividends_map" | "fixed" | "magic";
+type InvestSubTab = "overview" | "variable" | "evolution" | "dividends_map" | "fixed" | "magic";
 
 const PIE_PALETTE = ["#334155", "#10B981", "#0284C7", "#6366F1", "#E11D48", "#D97706", "#64748B"];
+
+function formatSharesQty(q: number): string {
+  const num = Number(q) || 0;
+  if (Math.abs(num - Math.round(num)) < 1e-6) {
+    return Math.round(num).toLocaleString("pt-BR");
+  }
+  return num.toLocaleString("pt-BR", { maximumFractionDigits: 4 });
+}
 
 export function InvestmentsHubView() {
   const {
@@ -107,6 +119,10 @@ export function InvestmentsHubView() {
 
   const [subTab, setSubTab] = useState<InvestSubTab>("overview");
   const [dividendYear, setDividendYear] = useState<number>(() => new Date().getFullYear());
+  const [evolutionYear, setEvolutionYear] = useState<number>(() => new Date().getFullYear());
+  const [evolutionTypeFilter, setEvolutionTypeFilter] = useState<"ALL" | "Ação" | "FII" | "BDR_ETF">("ALL");
+  const [evolutionLayout, setEvolutionLayout] = useState<"compact" | "spreadsheet">("compact");
+  const [evolutionChartTicker, setEvolutionChartTicker] = useState<string>("ALL");
   const [snowballHorizonMonths, setSnowballHorizonMonths] = useState<number>(12);
   const [snowballOnlyMagic, setSnowballOnlyMagic] = useState<boolean>(true);
 
@@ -394,6 +410,145 @@ export function InvestmentsHubView() {
     () => buildUpcomingDividendsSchedule(enrichedVariable, state.dividends),
     [enrichedVariable, state.dividends],
   );
+
+  // 3.3B Evolução Mensal das Ações (Cotas, Valor Médio, Proventos)
+  const availableEvolutionYears = useMemo(() => {
+    const curY = new Date().getFullYear();
+    const set = new Set<number>([curY - 2, curY - 1, curY, curY + 1]);
+    for (const tr of state.trades) {
+      const y = Number(tr.tradeDate?.slice(0, 4));
+      if (y >= 2000 && y <= 2100) set.add(y);
+    }
+    for (const d of state.dividends) {
+      const y = Number(d.payDate?.slice(0, 4));
+      if (y >= 2000 && y <= 2100) set.add(y);
+    }
+    return Array.from(set).sort((a, b) => a - b);
+  }, [state.trades, state.dividends]);
+
+  const assetEvolutionData = useMemo(() => {
+    const matchesFilter = (type: VariableAssetType) => {
+      if (evolutionTypeFilter === "ALL") return true;
+      if (evolutionTypeFilter === "BDR_ETF") {
+        return type === "BDR" || type === "ETF";
+      }
+      return type === evolutionTypeFilter;
+    };
+
+    const typeByTicker = new Map<string, VariableAssetType>();
+    for (const a of state.variableAssets) {
+      typeByTicker.set(a.ticker.trim().toUpperCase(), a.type);
+    }
+
+    const filteredAssets = state.variableAssets.filter((a) =>
+      matchesFilter(a.type),
+    );
+    const filteredTrades = state.trades.filter((t) => {
+      const tk = t.ticker.trim().toUpperCase();
+      const tp = typeByTicker.get(tk) ?? t.assetType ?? inferVariableAssetType(tk);
+      return matchesFilter(tp);
+    });
+    const filteredDividends = state.dividends.filter((d) => {
+      const tk = d.ticker.trim().toUpperCase();
+      const tp = typeByTicker.get(tk) ?? inferVariableAssetType(tk);
+      return matchesFilter(tp);
+    });
+
+    return buildMonthlyAssetEvolution(
+      filteredAssets,
+      filteredTrades,
+      filteredDividends,
+      evolutionYear,
+    );
+  }, [
+    state.variableAssets,
+    state.trades,
+    state.dividends,
+    evolutionYear,
+    evolutionTypeFilter,
+  ]);
+
+  const evolutionKpis = useMemo(() => {
+    const activeIdx = assetEvolutionData.latestActiveMonthIndex;
+    const totalSharesEnd =
+      activeIdx >= 0 ? assetEvolutionData.monthlyTotals[activeIdx].totalShares : 0;
+    const totalInvestedEnd =
+      activeIdx >= 0 ? assetEvolutionData.monthlyTotals[activeIdx].totalInvestedCost : 0;
+    const totalYearDeltaShares =
+      Math.round(
+        assetEvolutionData.rows.reduce((s, r) => s + r.yearDeltaShares, 0) * 1e6,
+      ) / 1e6;
+
+    const activeMonths = assetEvolutionData.monthlyTotals.filter(
+      (m) => !m.isFuture && (m.totalShares > 0 || m.totalDividends > 0),
+    ).length;
+    const avgMonthlyDividends =
+      activeMonths > 0
+        ? assetEvolutionData.grandTotalDividendsYear / activeMonths
+        : 0;
+
+    let topGrowthRow = assetEvolutionData.rows[0] ?? null;
+    for (const row of assetEvolutionData.rows) {
+      if (!topGrowthRow) {
+        topGrowthRow = row;
+        continue;
+      }
+      if (row.yearDeltaShares > topGrowthRow.yearDeltaShares) {
+        topGrowthRow = row;
+      } else if (
+        row.yearDeltaShares === topGrowthRow.yearDeltaShares &&
+        row.totalDividendsYear > topGrowthRow.totalDividendsYear
+      ) {
+        topGrowthRow = row;
+      }
+    }
+
+    return {
+      totalSharesEnd,
+      totalInvestedEnd,
+      totalYearDeltaShares,
+      avgMonthlyDividends,
+      topGrowthRow,
+      activeMonthName:
+        activeIdx >= 0 ? MONTHS_FULL[activeIdx] || MONTHS_SHORT[activeIdx] : "—",
+    };
+  }, [assetEvolutionData]);
+
+  const evolutionChartData = useMemo(() => {
+    const selectedRow =
+      evolutionChartTicker !== "ALL"
+        ? assetEvolutionData.rows.find((r) => r.ticker === evolutionChartTicker) ?? null
+        : null;
+
+    const points = MONTHS_SHORT.map((shortName, idx) => {
+      const fullName = MONTHS_FULL[idx] || shortName;
+      if (selectedRow) {
+        const cell = selectedRow.months[idx];
+        return {
+          label: shortName,
+          fullLabel: fullName,
+          Cotas: cell.shares,
+          PrecoMedio: cell.averagePrice,
+          CustoInvestido: cell.investedCost,
+          Provento: cell.dividendReceived,
+        };
+      }
+      const tot = assetEvolutionData.monthlyTotals[idx];
+      return {
+        label: shortName,
+        fullLabel: fullName,
+        Cotas: tot.totalShares,
+        PrecoMedio:
+          tot.totalShares > 0
+            ? Number((tot.totalInvestedCost / tot.totalShares).toFixed(2))
+            : 0,
+        CustoInvestido: tot.totalInvestedCost,
+        Provento: tot.totalDividends,
+      };
+    });
+
+    return { selectedRow, points };
+  }, [assetEvolutionData, evolutionChartTicker]);
 
   // 3.4 Ação de "Reinvestir os Proventos" nas próprias ações/FIIs que alcançaram o Número Mágico
   const magicReachedAssets = useMemo(
@@ -854,9 +1009,10 @@ export function InvestmentsHubView() {
           {[
             { id: "overview", label: "1. Visão Consolidada & Perspectiva" },
             { id: "variable", label: "2. Ações, FIIs, Ordens & Proventos" },
-            { id: "dividends_map", label: "3. Demonstrativo Anual & Calendário de Dividendos" },
-            { id: "magic", label: "4. Número Mágico & Reinvestir Proventos" },
-            { id: "fixed", label: "5. Renda Fixa, Tesouro & Fundos" },
+            { id: "evolution", label: "3. Evolução Mensal das Ações" },
+            { id: "dividends_map", label: "4. Demonstrativo Anual & Calendário de Dividendos" },
+            { id: "magic", label: "5. Número Mágico & Reinvestir Proventos" },
+            { id: "fixed", label: "6. Renda Fixa, Tesouro & Fundos" },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -1414,7 +1570,756 @@ export function InvestmentsHubView() {
       )}
 
       {/* =====================================================================
-          ABA 5: RENDA FIXA, TESOURO DIRETO & FUNDOS (PADRÃO ANBIMA DU/252)
+          ABA 3: EVOLUÇÃO MENSAL DAS AÇÕES (COTAS, VALOR MÉDIO & PROVENTOS)
+         ===================================================================== */}
+      {subTab === "evolution" && (() => {
+        const nowRef = new Date();
+        const curY = nowRef.getFullYear();
+        const curM = nowRef.getMonth() + 1;
+
+        return (
+          <div className="space-y-6">
+            {/* Barra de Filtros e Controles */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+              <div className="flex flex-wrap items-center gap-2">
+                {(
+                  [
+                    { id: "ALL", label: "Todos os Ativos" },
+                    { id: "Ação", label: "Só Ações" },
+                    { id: "FII", label: "Só FIIs" },
+                    { id: "BDR_ETF", label: "BDRs & ETFs" },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setEvolutionTypeFilter(f.id)}
+                    className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                      evolutionTypeFilter === f.id
+                        ? "bg-slate-900 text-white shadow-xs"
+                        : "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setEvolutionLayout("compact")}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                      evolutionLayout === "compact"
+                        ? "bg-white text-slate-900 shadow-2xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    Visão Compacta (Mês a Mês)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEvolutionLayout("spreadsheet")}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                      evolutionLayout === "spreadsheet"
+                        ? "bg-white text-slate-900 shadow-2xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    Visão Planilha (3 Colunas/Mês)
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <span className="text-xs font-medium text-slate-500">Ano:</span>
+                  <select
+                    value={evolutionYear}
+                    onChange={(e) => setEvolutionYear(Number(e.target.value))}
+                    className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs font-semibold text-slate-900"
+                  >
+                    {availableEvolutionYears.map((y) => (
+                      <option key={y} value={y}>
+                        {y}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => openQuickTrade("buy")}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-slate-800"
+                >
+                  <PlusCircle className="size-3.5" />
+                  Lançar Compra / Venda
+                </button>
+              </div>
+            </div>
+
+            {/* 4 KPIs Executivos da Evolução Mensal */}
+            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+              <StatCard
+                label={`Cotas Acumuladas (${evolutionYear})`}
+                value={`${formatSharesQty(evolutionKpis.totalSharesEnd)} cotas`}
+                tone="default"
+                hint={`${evolutionKpis.totalYearDeltaShares >= 0 ? "+" : ""}${formatSharesQty(
+                  evolutionKpis.totalYearDeltaShares,
+                )} cotas via ordens em ${evolutionYear} (ref. ${evolutionKpis.activeMonthName})`}
+              />
+              <StatCard
+                label="Custo Total Investido (PM)"
+                value={brl(evolutionKpis.totalInvestedEnd)}
+                tone="gold"
+                hint={`${assetEvolutionData.rows.length} ativo(s) monitorado(s) na evolução de ${evolutionYear}`}
+              />
+              <StatCard
+                label={`Proventos Recebidos (${evolutionYear})`}
+                value={brl(assetEvolutionData.grandTotalDividendsYear)}
+                tone="positive"
+                hint={`Média mensal ativa: ${brl(evolutionKpis.avgMonthlyDividends)}/mês`}
+              />
+              <StatCard
+                label={
+                  evolutionKpis.topGrowthRow && evolutionKpis.topGrowthRow.yearDeltaShares > 0
+                    ? "Maior Crescimento no Ano"
+                    : "Destaque da Carteira no Ano"
+                }
+                value={evolutionKpis.topGrowthRow ? evolutionKpis.topGrowthRow.ticker : "—"}
+                tone="sky"
+                hint={
+                  evolutionKpis.topGrowthRow
+                    ? evolutionKpis.topGrowthRow.yearDeltaShares > 0
+                      ? `+${formatSharesQty(
+                          evolutionKpis.topGrowthRow.yearDeltaShares,
+                        )} cotas · PM ${brl(evolutionKpis.topGrowthRow.endYearAveragePrice)}`
+                      : `${formatSharesQty(
+                          evolutionKpis.topGrowthRow.endYearShares,
+                        )} cotas · Prov: ${brl(evolutionKpis.topGrowthRow.totalDividendsYear)}`
+                    : "Sem movimentação registrada no ano"
+                }
+              />
+            </div>
+
+            {/* Matriz Mensal: Colunas com Nome do Mês x Linhas de Cada Ação */}
+            <Panel
+              title={`Evolução Mensal por Ativo (${evolutionYear}) — Cotas, Valor Médio e Proventos`}
+              subtitle="Acompanhe mês a mês a evolução da quantidade de cotas (com ganho/compra no mês), preço médio ponderado e proventos efetivamente recebidos."
+            >
+              {assetEvolutionData.rows.length === 0 ? (
+                <EmptyState
+                  title={`Nenhuma posição, ordem ou provento registrado em ${evolutionYear} para este filtro`}
+                  description="Lance suas compras ou vendas em 'Lançar Compra / Venda', altere o ano acima ou clique em 'Ler da Planilha' para importar sua carteira."
+                  action={
+                    <button
+                      type="button"
+                      onClick={() => openQuickTrade("buy")}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800"
+                    >
+                      <PlusCircle className="size-4" />
+                      Lançar Primeira Compra
+                    </button>
+                  }
+                />
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-slate-200">
+                  <table
+                    className={`w-full text-xs ${
+                      evolutionLayout === "spreadsheet" ? "min-w-[2650px]" : "min-w-[1980px]"
+                    }`}
+                  >
+                    <thead>
+                      {evolutionLayout === "compact" ? (
+                        <tr className="border-b border-slate-200 bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                          <th className="sticky left-0 z-20 min-w-[205px] border-r border-slate-200 bg-slate-50 px-3 py-3">
+                            Ativo / Ação
+                          </th>
+                          {MONTHS_FULL.map((monthName, idx) => {
+                            const m = idx + 1;
+                            const isCurrent = evolutionYear === curY && m === curM;
+                            return (
+                              <th
+                                key={monthName}
+                                className={`min-w-[144px] border-l border-slate-200 px-2.5 py-3 text-right ${
+                                  isCurrent ? "bg-sky-50 text-sky-900" : ""
+                                }`}
+                              >
+                                {monthName}
+                                {isCurrent && (
+                                  <span className="ml-1 rounded bg-sky-200/70 px-1 py-0.5 text-[9px] font-bold text-sky-800">
+                                    Atual
+                                  </span>
+                                )}
+                              </th>
+                            );
+                          })}
+                          <th className="min-w-[160px] border-l-2 border-slate-300 bg-slate-100/80 px-3 py-3 text-right text-slate-900">
+                            Posição &amp; Proventos ({evolutionYear})
+                          </th>
+                        </tr>
+                      ) : (
+                        <>
+                          <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-700">
+                            <th
+                              rowSpan={2}
+                              className="sticky left-0 z-20 min-w-[205px] border-r border-slate-200 bg-slate-50 px-3 py-2.5 text-left align-middle"
+                            >
+                              Ativo / Ação
+                            </th>
+                            {MONTHS_FULL.map((monthName, idx) => {
+                              const m = idx + 1;
+                              const isCurrent = evolutionYear === curY && m === curM;
+                              return (
+                                <th
+                                  key={monthName}
+                                  colSpan={3}
+                                  className={`border-l border-slate-200 px-2 py-2 text-center ${
+                                    isCurrent ? "bg-sky-50 text-sky-900" : ""
+                                  }`}
+                                >
+                                  {monthName}
+                                  {isCurrent && (
+                                    <span className="ml-1 rounded bg-sky-200/70 px-1 py-0.5 text-[9px] font-bold text-sky-800">
+                                      Atual
+                                    </span>
+                                  )}
+                                </th>
+                              );
+                            })}
+                            <th
+                              colSpan={3}
+                              className="border-l-2 border-slate-300 bg-slate-100/80 px-2 py-2 text-center text-slate-900"
+                            >
+                              Resumo ({evolutionYear})
+                            </th>
+                          </tr>
+                          <tr className="border-b border-slate-200 bg-slate-50/80 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                            {MONTHS_FULL.map((monthName, idx) => {
+                              const m = idx + 1;
+                              const isCurrent = evolutionYear === curY && m === curM;
+                              const colBg = isCurrent ? "bg-sky-50/60" : "";
+                              return (
+                                <React.Fragment key={`${monthName}-sub`}>
+                                  <th className={`border-l border-slate-200 px-2 py-1.5 text-right ${colBg}`}>
+                                    Cotas
+                                  </th>
+                                  <th className={`px-2 py-1.5 text-right ${colBg}`}>Valor Médio</th>
+                                  <th className={`px-2 py-1.5 text-right text-emerald-700 ${colBg}`}>
+                                    Provento
+                                  </th>
+                                </React.Fragment>
+                              );
+                            })}
+                            <th className="border-l-2 border-slate-300 bg-slate-100/80 px-2 py-1.5 text-right">
+                              Cotas
+                            </th>
+                            <th className="bg-slate-100/80 px-2 py-1.5 text-right">Valor Médio</th>
+                            <th className="bg-slate-100/80 px-2 py-1.5 text-right text-emerald-700">
+                              Prov. Ano
+                            </th>
+                          </tr>
+                        </>
+                      )}
+                    </thead>
+
+                    <tbody className="divide-y divide-slate-200 bg-white">
+                      {assetEvolutionData.rows.map((row) => {
+                        const badgeTone =
+                          row.type === "FII"
+                            ? "sky"
+                            : row.type === "ETF" || row.type === "BDR"
+                              ? "purple"
+                              : "gold";
+                        const isChartSelected = evolutionChartTicker === row.ticker;
+
+                        return (
+                          <tr
+                            key={row.ticker}
+                            className={`group transition-colors hover:bg-slate-50/80 ${
+                              isChartSelected ? "bg-sky-50/30" : ""
+                            }`}
+                          >
+                            {/* Coluna fixa à esquerda com Ticker, classe e atalhos rápidos */}
+                            <td className="sticky left-0 z-10 border-r border-slate-200 bg-white px-3 py-2.5 group-hover:bg-slate-50">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEvolutionChartTicker((prev) =>
+                                        prev === row.ticker ? "ALL" : row.ticker,
+                                      )
+                                    }
+                                    title="Clique para destacar este ativo no gráfico abaixo"
+                                    className="font-mono text-xs font-bold text-slate-900 hover:text-sky-700 hover:underline"
+                                  >
+                                    {row.ticker}
+                                  </button>
+                                  <Badge tone={badgeTone}>{row.type}</Badge>
+                                </div>
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openQuickTrade(
+                                        "buy",
+                                        row.ticker,
+                                        row.type,
+                                        row.currentPrice,
+                                        row.segment,
+                                      )
+                                    }
+                                    title={`Lançar compra de ${row.ticker}`}
+                                    className="rounded border border-slate-200 bg-slate-50 p-1 text-slate-600 transition hover:border-sky-300 hover:bg-sky-50 hover:text-sky-700"
+                                  >
+                                    <Plus className="size-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openQuickDividend(row.ticker, row.type)}
+                                    title={`Lançar provento de ${row.ticker}`}
+                                    className="rounded border border-slate-200 bg-slate-50 p-1 text-slate-600 transition hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-700"
+                                  >
+                                    <HandCoins className="size-3" />
+                                  </button>
+                                </div>
+                              </div>
+                              <div className="mt-1 flex items-center justify-between gap-2 text-[10px]">
+                                {row.yearDeltaShares > 0 ? (
+                                  <span className="font-mono font-semibold text-emerald-700">
+                                    +{formatSharesQty(row.yearDeltaShares)} cotas em {evolutionYear}
+                                  </span>
+                                ) : row.yearDeltaShares < 0 ? (
+                                  <span className="font-mono font-semibold text-rose-700">
+                                    {formatSharesQty(row.yearDeltaShares)} cotas em {evolutionYear}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400">
+                                    {formatSharesQty(row.endYearShares)} cotas no período
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+
+                            {evolutionLayout === "compact"
+                              ? row.months.map((cell) => {
+                                  const isCurrent =
+                                    evolutionYear === curY && cell.month === curM;
+                                  return (
+                                    <td
+                                      key={cell.ym}
+                                      className={`border-l border-slate-100 px-2.5 py-2 align-top ${
+                                        isCurrent ? "bg-sky-50/40" : ""
+                                      }`}
+                                    >
+                                      {!cell.hasActivityOrPosition ? (
+                                        <span className="block py-2 text-right font-mono text-slate-300">
+                                          —
+                                        </span>
+                                      ) : (
+                                        <div className="space-y-0.5 tabular-nums">
+                                          <div className="flex items-center justify-between gap-1.5">
+                                            <span className="text-[10px] text-slate-400">Cotas</span>
+                                            <span className="inline-flex items-center gap-1 whitespace-nowrap font-mono font-bold text-slate-900">
+                                              {formatSharesQty(cell.shares)}
+                                              {cell.deltaShares > 0 && (
+                                                <span className="rounded bg-emerald-50 px-1 py-0.2 text-[9px] font-semibold text-emerald-700">
+                                                  +{formatSharesQty(cell.deltaShares)}
+                                                </span>
+                                              )}
+                                              {cell.deltaShares < 0 && (
+                                                <span className="rounded bg-rose-50 px-1 py-0.2 text-[9px] font-semibold text-rose-700">
+                                                  {formatSharesQty(cell.deltaShares)}
+                                                </span>
+                                              )}
+                                            </span>
+                                          </div>
+                                          <div className="flex items-center justify-between gap-1.5">
+                                            <span className="text-[10px] text-slate-400">V. Médio</span>
+                                            <span
+                                              className="whitespace-nowrap font-mono text-[11px] text-slate-600"
+                                              title={
+                                                cell.deltaAveragePrice !== 0
+                                                  ? `Variação no PM vs mês anterior: ${
+                                                      cell.deltaAveragePrice > 0 ? "+" : ""
+                                                    }${brl(cell.deltaAveragePrice)}`
+                                                  : undefined
+                                              }
+                                            >
+                                              {cell.shares > 0 ? brl(cell.averagePrice) : "—"}
+                                            </span>
+                                          </div>
+                                          <div className="flex items-center justify-between gap-1.5">
+                                            <span className="text-[10px] text-slate-400">Provento</span>
+                                            <span
+                                              className={`whitespace-nowrap font-mono text-[11px] ${
+                                                cell.dividendReceived > 0
+                                                  ? "font-semibold text-emerald-700"
+                                                  : "text-slate-400"
+                                              }`}
+                                            >
+                                              {cell.dividendReceived > 0
+                                                ? `+ ${brl(cell.dividendReceived)}`
+                                                : "R$ 0,00"}
+                                            </span>
+                                          </div>
+                                        </div>
+                                      )}
+                                    </td>
+                                  );
+                                })
+                              : row.months.map((cell) => {
+                                  const isCurrent =
+                                    evolutionYear === curY && cell.month === curM;
+                                  const colBg = isCurrent ? "bg-sky-50/40" : "";
+                                  if (!cell.hasActivityOrPosition) {
+                                    return (
+                                      <React.Fragment key={cell.ym}>
+                                        <td
+                                          className={`border-l border-slate-100 px-2 py-2.5 text-right font-mono text-slate-300 ${colBg}`}
+                                        >
+                                          —
+                                        </td>
+                                        <td
+                                          className={`px-2 py-2.5 text-right font-mono text-slate-300 ${colBg}`}
+                                        >
+                                          —
+                                        </td>
+                                        <td
+                                          className={`px-2 py-2.5 text-right font-mono text-slate-300 ${colBg}`}
+                                        >
+                                          —
+                                        </td>
+                                      </React.Fragment>
+                                    );
+                                  }
+                                  return (
+                                    <React.Fragment key={cell.ym}>
+                                      <td
+                                        className={`whitespace-nowrap border-l border-slate-100 px-2 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums ${colBg}`}
+                                      >
+                                        {formatSharesQty(cell.shares)}
+                                        {cell.deltaShares > 0 && (
+                                          <span className="ml-1 rounded bg-emerald-50 px-1 text-[9px] font-semibold text-emerald-700">
+                                            +{formatSharesQty(cell.deltaShares)}
+                                          </span>
+                                        )}
+                                        {cell.deltaShares < 0 && (
+                                          <span className="ml-1 rounded bg-rose-50 px-1 text-[9px] font-semibold text-rose-700">
+                                            {formatSharesQty(cell.deltaShares)}
+                                          </span>
+                                        )}
+                                      </td>
+                                      <td
+                                        className={`whitespace-nowrap px-2 py-2.5 text-right font-mono text-slate-600 tabular-nums ${colBg}`}
+                                      >
+                                        {cell.shares > 0 ? brl(cell.averagePrice) : "—"}
+                                      </td>
+                                      <td
+                                        className={`whitespace-nowrap px-2 py-2.5 text-right font-mono tabular-nums ${
+                                          cell.dividendReceived > 0
+                                            ? "font-semibold text-emerald-700"
+                                            : "text-slate-400"
+                                        } ${colBg}`}
+                                      >
+                                        {cell.dividendReceived > 0
+                                          ? brl(cell.dividendReceived)
+                                          : "R$ 0,00"}
+                                      </td>
+                                    </React.Fragment>
+                                  );
+                                })}
+
+                            {/* Resumo à Direita */}
+                            {evolutionLayout === "compact" ? (
+                              <td className="border-l-2 border-slate-200 bg-slate-50/70 px-3 py-2 align-top tabular-nums">
+                                <div className="space-y-0.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[10px] text-slate-500">Cotas</span>
+                                    <span className="whitespace-nowrap font-mono font-bold text-slate-900">
+                                      {formatSharesQty(row.endYearShares)}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[10px] text-slate-500">V. Médio</span>
+                                    <span className="whitespace-nowrap font-mono text-[11px] font-medium text-slate-700">
+                                      {row.endYearShares > 0
+                                        ? brl(row.endYearAveragePrice)
+                                        : "—"}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[10px] text-slate-500">Prov. Ano</span>
+                                    <span className="whitespace-nowrap font-mono text-[11px] font-bold text-emerald-700">
+                                      {brl(row.totalDividendsYear)}
+                                    </span>
+                                  </div>
+                                </div>
+                              </td>
+                            ) : (
+                              <>
+                                <td className="whitespace-nowrap border-l-2 border-slate-200 bg-slate-50/70 px-2 py-2.5 text-right font-mono font-bold text-slate-900 tabular-nums">
+                                  {formatSharesQty(row.endYearShares)}
+                                </td>
+                                <td className="whitespace-nowrap bg-slate-50/70 px-2 py-2.5 text-right font-mono font-medium text-slate-700 tabular-nums">
+                                  {row.endYearShares > 0 ? brl(row.endYearAveragePrice) : "—"}
+                                </td>
+                                <td className="whitespace-nowrap bg-slate-50/70 px-2 py-2.5 text-right font-mono font-bold text-emerald-700 tabular-nums">
+                                  {brl(row.totalDividendsYear)}
+                                </td>
+                              </>
+                            )}
+                          </tr>
+                        );
+                      })}
+
+                      {/* Linha Consolidada Mensal */}
+                      <tr className="border-t-2 border-slate-300 bg-slate-50 font-semibold">
+                        <td className="sticky left-0 z-10 border-r border-slate-200 bg-slate-100 px-3 py-3 text-slate-900">
+                          Total Mensal ({assetEvolutionData.rows.length} ativos)
+                        </td>
+
+                        {evolutionLayout === "compact"
+                          ? assetEvolutionData.monthlyTotals.map((m) => (
+                              <td
+                                key={m.ym}
+                                className="border-l border-slate-200 px-2.5 py-2.5 align-top tabular-nums"
+                              >
+                                {m.isFuture ? (
+                                  <span className="block py-1 text-right font-mono text-slate-300">
+                                    —
+                                  </span>
+                                ) : (
+                                  <div className="space-y-0.5 text-[11px]">
+                                    <div className="flex items-center justify-between gap-1.5">
+                                      <span className="text-[10px] font-normal text-slate-500">
+                                        Cotas
+                                      </span>
+                                      <span className="whitespace-nowrap font-mono font-bold text-slate-900">
+                                        {formatSharesQty(m.totalShares)}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center justify-between gap-1.5">
+                                      <span className="text-[10px] font-normal text-slate-500">
+                                        Custo PM
+                                      </span>
+                                      <span className="whitespace-nowrap font-mono text-slate-700">
+                                        {brl(m.totalInvestedCost)}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center justify-between gap-1.5">
+                                      <span className="text-[10px] font-normal text-slate-500">
+                                        Prov.
+                                      </span>
+                                      <span className="whitespace-nowrap font-mono font-bold text-emerald-700">
+                                        {brl(m.totalDividends)}
+                                      </span>
+                                    </div>
+                                  </div>
+                                )}
+                              </td>
+                            ))
+                          : assetEvolutionData.monthlyTotals.map((m) => (
+                              <React.Fragment key={m.ym}>
+                                <td className="whitespace-nowrap border-l border-slate-200 px-2 py-3 text-right font-mono text-slate-900 tabular-nums">
+                                  {m.isFuture ? "—" : formatSharesQty(m.totalShares)}
+                                </td>
+                                <td className="whitespace-nowrap px-2 py-3 text-right font-mono text-[11px] text-slate-600 tabular-nums">
+                                  {m.isFuture ? "—" : brl(m.totalInvestedCost)}
+                                </td>
+                                <td className="whitespace-nowrap px-2 py-3 text-right font-mono font-bold text-emerald-700 tabular-nums">
+                                  {m.isFuture ? "—" : brl(m.totalDividends)}
+                                </td>
+                              </React.Fragment>
+                            ))}
+
+                        {evolutionLayout === "compact" ? (
+                          <td className="border-l-2 border-slate-300 bg-slate-100 px-3 py-2.5 align-top tabular-nums">
+                            <div className="space-y-0.5 text-[11px]">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[10px] font-normal text-slate-500">Cotas</span>
+                                <span className="whitespace-nowrap font-mono font-bold text-slate-900">
+                                  {formatSharesQty(evolutionKpis.totalSharesEnd)}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[10px] font-normal text-slate-500">
+                                  Custo PM
+                                </span>
+                                <span className="whitespace-nowrap font-mono text-slate-800">
+                                  {brl(evolutionKpis.totalInvestedEnd)}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[10px] font-normal text-slate-500">
+                                  Prov. Ano
+                                </span>
+                                <span className="whitespace-nowrap font-mono font-bold text-emerald-700">
+                                  {brl(assetEvolutionData.grandTotalDividendsYear)}
+                                </span>
+                              </div>
+                            </div>
+                          </td>
+                        ) : (
+                          <>
+                            <td className="whitespace-nowrap border-l-2 border-slate-300 bg-slate-100 px-2 py-3 text-right font-mono text-slate-900 tabular-nums">
+                              {formatSharesQty(evolutionKpis.totalSharesEnd)}
+                            </td>
+                            <td className="whitespace-nowrap bg-slate-100 px-2 py-3 text-right font-mono text-slate-800 tabular-nums">
+                              {brl(evolutionKpis.totalInvestedEnd)}
+                            </td>
+                            <td className="whitespace-nowrap bg-slate-100 px-2 py-3 text-right font-mono font-bold text-emerald-700 tabular-nums">
+                              {brl(assetEvolutionData.grandTotalDividendsYear)}
+                            </td>
+                          </>
+                        )}
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </Panel>
+
+            {/* Gráfico Interativo de Crescimento Mensal */}
+            {assetEvolutionData.rows.length > 0 && (
+              <Panel
+                title={
+                  evolutionChartData.selectedRow
+                    ? `Crescimento Mensal: ${evolutionChartData.selectedRow.ticker} (${evolutionYear})`
+                    : `Crescimento Mensal Consolidado da Carteira (${evolutionYear})`
+                }
+                subtitle={
+                  evolutionChartData.selectedRow
+                    ? `Quantidade de cotas acumuladas e proventos recebidos mês a mês em ${evolutionChartData.selectedRow.ticker}`
+                    : "Evolução mensal do capital investido pelo Preço Médio (Cotas × Valor Médio) e proventos recebidos no mês"
+                }
+                actions={
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs text-slate-500">Analisar ativo:</span>
+                    <select
+                      value={evolutionChartData.selectedRow ? evolutionChartTicker : "ALL"}
+                      onChange={(e) => setEvolutionChartTicker(e.target.value)}
+                      className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs font-semibold text-slate-900"
+                    >
+                      <option value="ALL">Carteira Filtrada (Consolidado)</option>
+                      {assetEvolutionData.rows.map((r) => (
+                        <option key={r.ticker} value={r.ticker}>
+                          {r.ticker} ({formatSharesQty(r.endYearShares)} cotas)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                }
+              >
+                {evolutionChartData.selectedRow && (
+                  <div className="mb-4 grid grid-cols-3 gap-3">
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                      <span className="text-[10px] font-semibold uppercase text-slate-500">
+                        Cotas no Ano ({evolutionYear})
+                      </span>
+                      <p className="mt-0.5 font-mono text-base font-bold text-slate-900 tabular-nums">
+                        {formatSharesQty(evolutionChartData.selectedRow.startYearShares)} →{" "}
+                        {formatSharesQty(evolutionChartData.selectedRow.endYearShares)} cotas
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                      <span className="text-[10px] font-semibold uppercase text-slate-500">
+                        Valor Médio Atual (PM)
+                      </span>
+                      <p className="mt-0.5 font-mono text-base font-bold text-slate-900 tabular-nums">
+                        {brl(evolutionChartData.selectedRow.endYearAveragePrice)}
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                      <span className="text-[10px] font-semibold uppercase text-slate-500">
+                        Proventos em {evolutionYear}
+                      </span>
+                      <p className="mt-0.5 font-mono text-base font-bold text-emerald-700 tabular-nums">
+                        {brl(evolutionChartData.selectedRow.totalDividendsYear)}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                <div className="h-72">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <ComposedChart data={evolutionChartData.points}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                      <XAxis dataKey="label" stroke="#64748b" fontSize={12} />
+                      <YAxis
+                        yAxisId="left"
+                        stroke="#64748b"
+                        fontSize={12}
+                        tickFormatter={(v) => compactBrl(Number(v))}
+                      />
+                      <YAxis
+                        yAxisId="right"
+                        orientation="right"
+                        stroke="#0284c7"
+                        fontSize={12}
+                        tickFormatter={(v) =>
+                          evolutionChartData.selectedRow
+                            ? `${formatSharesQty(Number(v))}c`
+                            : compactBrl(Number(v))
+                        }
+                      />
+                      <Tooltip
+                        labelFormatter={(_, payload) =>
+                          payload?.[0]?.payload?.fullLabel || ""
+                        }
+                        formatter={(value: number, name: string) =>
+                          name.includes("Cotas")
+                            ? [`${formatSharesQty(Number(value))} cotas`, name]
+                            : [brl(Number(value)), name]
+                        }
+                        contentStyle={{
+                          backgroundColor: "#ffffff",
+                          borderColor: "#e2e8f0",
+                          borderRadius: 12,
+                        }}
+                      />
+                      <Legend />
+                      <Bar
+                        yAxisId="left"
+                        dataKey="Provento"
+                        name="Proventos Recebidos (R$)"
+                        fill="#059669"
+                        radius={[4, 4, 0, 0]}
+                        maxBarSize={42}
+                      />
+                      {evolutionChartData.selectedRow ? (
+                        <Line
+                          yAxisId="right"
+                          type="monotone"
+                          dataKey="Cotas"
+                          name="Quantidade de Cotas"
+                          stroke="#0284C7"
+                          strokeWidth={2.5}
+                          dot={{ r: 3.5 }}
+                        />
+                      ) : (
+                        <Area
+                          yAxisId="right"
+                          type="monotone"
+                          dataKey="CustoInvestido"
+                          name="Capital Investido no PM (R$)"
+                          stroke="#0F172A"
+                          fill="#0F172A"
+                          fillOpacity={0.08}
+                          strokeWidth={2}
+                        />
+                      )}
+                    </ComposedChart>
+                  </ResponsiveContainer>
+                </div>
+              </Panel>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* =====================================================================
+          ABA 6: RENDA FIXA, TESOURO DIRETO & FUNDOS (PADRÃO ANBIMA DU/252)
          ===================================================================== */}
       {subTab === "fixed" && (
         <div className="space-y-6">

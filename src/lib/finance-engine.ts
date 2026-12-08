@@ -10,8 +10,17 @@ import type {
   FixedIncomeType,
   RentalContract,
   VariableAsset,
+  VariableAssetType,
 } from "../types/wealth";
-import { addMonthsIso, daysBetween, monthsBetweenIso, todayIso } from "./format";
+import {
+  addMonthsIso,
+  daysBetween,
+  MONTHS_FULL,
+  MONTHS_SHORT,
+  monthsBetweenIso,
+  todayIso,
+} from "./format";
+import { inferVariableAssetType } from "./google-sheets";
 
 /* ============================================================================
  * 1. PRECISÃO DE CENTAVOS & CARTÕES DE CRÉDITO
@@ -591,6 +600,389 @@ export function buildUpcomingDividendsSchedule(
       };
     })
     .sort((a, b) => a.nextExpectedDate.localeCompare(b.nextExpectedDate));
+}
+
+export interface MonthlyAssetEvolutionCell {
+  month: number; // 1..12
+  ym: string; // YYYY-MM
+  isFuture: boolean;
+  hasActivityOrPosition: boolean;
+  isBaselineStart: boolean;
+  shares: number;
+  deltaShares: number; // variação líquida de cotas por compras/vendas no mês
+  averagePrice: number;
+  deltaAveragePrice: number; // variação do PM vs mês anterior (quando ambos tinham cotas > 0)
+  investedCost: number; // shares * averagePrice
+  dividendReceived: number;
+  tradesCountInMonth: number;
+}
+
+export interface MonthlyAssetEvolutionRow {
+  ticker: string;
+  name: string;
+  type: VariableAssetType;
+  segment: string;
+  currentPrice: number;
+  months: MonthlyAssetEvolutionCell[]; // 12 meses (Jan..Dez do ano selecionado)
+  startYearShares: number;
+  endYearShares: number;
+  yearDeltaShares: number; // saldo líquido de cotas compradas/vendidas no ano
+  endYearAveragePrice: number;
+  endYearInvestedCost: number;
+  totalDividendsYear: number;
+}
+
+export interface MonthlyAssetEvolutionSummary {
+  year: number;
+  rows: MonthlyAssetEvolutionRow[];
+  monthlyTotals: {
+    month: number;
+    ym: string;
+    label: string;
+    fullLabel: string;
+    isFuture: boolean;
+    totalShares: number;
+    deltaShares: number;
+    totalInvestedCost: number;
+    totalDividends: number;
+  }[];
+  grandTotalDividendsYear: number;
+  latestActiveMonthIndex: number; // 0..11, ou -1 se o ano inteiro for futuro
+}
+
+/**
+ * Reconstrói a evolução mensal (Janeiro a Dezembro) por ativo:
+ * - Quantidade de cotas acumulada ao fim de cada mês (+ variação por ordens no mês)
+ * - Preço Médio ponderado ao fim de cada mês
+ * - Proventos efetivamente recebidos em cada mês
+ *
+ * Reconcilia ativos já existentes/importados da planilha com todo o histórico de
+ * ordens (`trades`) por indução reversa para não zerar posições pré-existentes.
+ */
+export function buildMonthlyAssetEvolution(
+  assets: VariableAsset[],
+  trades: AssetTrade[],
+  dividends: AssetDividend[],
+  year: number,
+): MonthlyAssetEvolutionSummary {
+  const today = todayIso();
+  const currentYm = today.slice(0, 7);
+  const yearPrefix = String(year);
+  const yearStartYm = `${yearPrefix}-01`;
+  const yearEndYm = `${yearPrefix}-12`;
+
+  const assetByTicker = new Map<string, VariableAsset>();
+  const tickerOrder: string[] = [];
+  const registerTicker = (rawTicker: string) => {
+    const t = rawTicker.trim().toUpperCase();
+    if (!t) return;
+    if (!tickerOrder.includes(t)) tickerOrder.push(t);
+  };
+
+  for (const a of assets) {
+    const t = a.ticker.trim().toUpperCase();
+    if (!t) continue;
+    assetByTicker.set(t, a);
+    registerTicker(t);
+  }
+  for (const tr of trades) registerTicker(tr.ticker);
+  for (const d of dividends) registerTicker(d.ticker);
+
+  const isValidYm = (ym: string | undefined | null): ym is string =>
+    Boolean(ym && /^\d{4}-\d{2}$/.test(ym));
+
+  const rows: MonthlyAssetEvolutionRow[] = [];
+
+  for (const ticker of tickerOrder) {
+    const asset = assetByTicker.get(ticker);
+    const tickerTrades = trades
+      .filter((tr) => tr.ticker.trim().toUpperCase() === ticker && tr.tradeDate?.length >= 7)
+      .sort((a, b) => a.tradeDate.localeCompare(b.tradeDate));
+
+    const tickerDivs = dividends.filter(
+      (d) => d.ticker.trim().toUpperCase() === ticker && d.payDate?.length >= 7,
+    );
+
+    // 1. Indução reversa para descobrir posição pré-ordens (baseline)
+    let baselineQty = 0;
+    let baselineAvgPrice = 0;
+
+    if (asset && (Number(asset.quantity) || 0) > 0) {
+      let q = Number(asset.quantity) || 0;
+      let avg =
+        Number(asset.averagePrice) > 0
+          ? Number(asset.averagePrice)
+          : Number(asset.currentPrice) || 0;
+
+      for (let i = tickerTrades.length - 1; i >= 0; i--) {
+        const tr = tickerTrades[i];
+        const tq = Number(tr.quantity) || 0;
+        const tp = Number(tr.price) || 0;
+        const tf = Number(tr.fees) || 0;
+        if (tr.side === "buy") {
+          const prevQ = Math.max(0, q - tq);
+          const prevCost = q * avg - (tq * tp + tf);
+          avg = prevQ > 1e-6 ? (prevCost > 0 ? prevCost / prevQ : avg) : 0;
+          q = prevQ;
+        } else {
+          // Na B3, vendas preservam o preço médio das cotas remanescentes
+          q = q + tq;
+        }
+      }
+
+      baselineQty = q < 1e-6 ? 0 : Math.round(q * 1e6) / 1e6;
+      baselineAvgPrice = baselineQty > 0 ? Number(avg.toFixed(4)) : 0;
+    } else {
+      let run = 0;
+      let minRun = 0;
+      for (const tr of tickerTrades) {
+        const tq = Number(tr.quantity) || 0;
+        run += tr.side === "buy" ? tq : -tq;
+        if (run < minRun) minRun = run;
+      }
+      if (minRun < -1e-6) {
+        baselineQty = Math.round(-minRun * 1e6) / 1e6;
+        baselineAvgPrice =
+          (asset?.averagePrice && asset.averagePrice > 0
+            ? asset.averagePrice
+            : tickerTrades[0]?.price) || 0;
+      }
+    }
+
+    // 2. Determinar mês de início da posição base (quando existe posição pré-ordens)
+    const candidateYms: string[] = [];
+    if (tickerTrades.length > 0) candidateYms.push(tickerTrades[0].tradeDate.slice(0, 7));
+    for (const d of tickerDivs) candidateYms.push(d.payDate.slice(0, 7));
+    if (asset?.createdAt) candidateYms.push(asset.createdAt.slice(0, 7));
+    const validCandidates = candidateYms.filter(isValidYm).sort();
+    const fallbackYm =
+      asset?.lastUpdated && /^\d{4}-\d{2}/.test(asset.lastUpdated)
+        ? asset.lastUpdated.slice(0, 7)
+        : currentYm;
+    const baselineStartYm = validCandidates[0] || fallbackYm;
+
+    // 3. Agrupar ordens e proventos por YYYY-MM
+    const tradesByYm = new Map<string, AssetTrade[]>();
+    for (const tr of tickerTrades) {
+      const ym = tr.tradeDate.slice(0, 7);
+      if (!isValidYm(ym)) continue;
+      const list = tradesByYm.get(ym) ?? [];
+      list.push(tr);
+      tradesByYm.set(ym, list);
+    }
+
+    const divsByYm = new Map<string, number>();
+    for (const d of tickerDivs) {
+      const ym = d.payDate.slice(0, 7);
+      if (!isValidYm(ym)) continue;
+      divsByYm.set(ym, (divsByYm.get(ym) ?? 0) + (Number(d.amount) || 0));
+    }
+
+    // 4. Simulação cronológica mês a mês até Dezembro do ano selecionado
+    const startCandidates = [
+      `${year - 1}-12`,
+      yearStartYm,
+      ...(baselineQty > 0 ? [baselineStartYm] : []),
+      ...(tickerTrades.length > 0 && isValidYm(tickerTrades[0].tradeDate.slice(0, 7))
+        ? [tickerTrades[0].tradeDate.slice(0, 7)]
+        : []),
+    ].sort();
+    const rawStartYm = startCandidates[0] || `${year - 1}-12`;
+    const totalMonthsRaw = monthsBetweenIso(rawStartYm, yearEndYm);
+    const simStartYm =
+      totalMonthsRaw > 360 ? addMonthsIso(yearEndYm, -360) : rawStartYm;
+    const totalSteps = Math.max(12, monthsBetweenIso(simStartYm, yearEndYm) + 1);
+
+    let runningQty = 0;
+    let runningCost = 0;
+    let runningAvg = 0;
+    let baselineApplied = false;
+    let prevQty = 0;
+    let prevAvg = 0;
+    let startYearShares = 0;
+
+    const months: MonthlyAssetEvolutionCell[] = [];
+
+    for (let step = 0; step < totalSteps; step++) {
+      const ym = addMonthsIso(simStartYm, step);
+      if (ym > yearEndYm) break;
+
+      if (ym === yearStartYm) {
+        startYearShares = Math.round(runningQty * 1e6) / 1e6;
+      }
+
+      let baselineAppliedThisMonth = false;
+      if (baselineQty > 0 && !baselineApplied && ym >= baselineStartYm) {
+        runningCost += baselineQty * baselineAvgPrice;
+        runningQty += baselineQty;
+        runningAvg = runningQty > 0 ? runningCost / runningQty : 0;
+        baselineApplied = true;
+        baselineAppliedThisMonth = true;
+      }
+
+      const tradesInMonth = tradesByYm.get(ym) ?? [];
+      let netTradeDelta = 0;
+      for (const tr of tradesInMonth) {
+        const tq = Number(tr.quantity) || 0;
+        const tp = Number(tr.price) || 0;
+        const tf = Number(tr.fees) || 0;
+        if (tr.side === "buy") {
+          runningCost += tq * tp + tf;
+          runningQty += tq;
+          runningAvg = runningQty > 0 ? runningCost / runningQty : 0;
+          netTradeDelta += tq;
+        } else {
+          const sold = Math.min(tq, runningQty);
+          runningCost = Math.max(0, runningCost - sold * runningAvg);
+          runningQty = Math.max(0, runningQty - sold);
+          if (runningQty <= 1e-6) {
+            runningQty = 0;
+            runningCost = 0;
+            runningAvg = 0;
+          }
+          netTradeDelta -= sold;
+        }
+      }
+
+      const dividendReceived = Number((divsByYm.get(ym) ?? 0).toFixed(2));
+
+      if (ym >= yearStartYm && ym <= yearEndYm) {
+        const m = Number(ym.slice(5, 7));
+        const isFuture =
+          ym > currentYm && tradesInMonth.length === 0 && dividendReceived === 0;
+
+        if (isFuture) {
+          months.push({
+            month: m,
+            ym,
+            isFuture: true,
+            hasActivityOrPosition: false,
+            isBaselineStart: false,
+            shares: 0,
+            deltaShares: 0,
+            averagePrice: 0,
+            deltaAveragePrice: 0,
+            investedCost: 0,
+            dividendReceived: 0,
+            tradesCountInMonth: 0,
+          });
+        } else {
+          const shares = runningQty < 1e-6 ? 0 : Math.round(runningQty * 1e6) / 1e6;
+          const averagePrice = shares > 0 ? Number(runningAvg.toFixed(2)) : 0;
+          const investedCost = shares > 0 ? Number((shares * runningAvg).toFixed(2)) : 0;
+          const deltaShares =
+            Math.abs(netTradeDelta) < 1e-6 ? 0 : Math.round(netTradeDelta * 1e6) / 1e6;
+          const deltaAveragePrice =
+            prevQty > 1e-6 && shares > 0 && !baselineAppliedThisMonth
+              ? Number((runningAvg - prevAvg).toFixed(2))
+              : 0;
+          const hasActivityOrPosition =
+            shares > 0 || dividendReceived > 0 || tradesInMonth.length > 0;
+
+          months.push({
+            month: m,
+            ym,
+            isFuture: false,
+            hasActivityOrPosition,
+            isBaselineStart: baselineAppliedThisMonth,
+            shares,
+            deltaShares,
+            averagePrice,
+            deltaAveragePrice,
+            investedCost,
+            dividendReceived,
+            tradesCountInMonth: tradesInMonth.length,
+          });
+        }
+      }
+
+      prevQty = runningQty;
+      prevAvg = runningAvg;
+    }
+
+    if (months.length === 12 && months.some((c) => c.hasActivityOrPosition)) {
+      let lastNonFutureCell: MonthlyAssetEvolutionCell | null = null;
+      for (let idx = months.length - 1; idx >= 0; idx--) {
+        if (!months[idx].isFuture) {
+          lastNonFutureCell = months[idx];
+          break;
+        }
+      }
+      const refCell = lastNonFutureCell ?? months[11];
+      const yearDeltaShares =
+        Math.round(months.reduce((s, c) => s + c.deltaShares, 0) * 1e6) / 1e6;
+      const totalDividendsYear = Number(
+        months.reduce((s, c) => s + c.dividendReceived, 0).toFixed(2),
+      );
+      const inferredType: VariableAssetType =
+        asset?.type ?? tickerTrades[0]?.assetType ?? inferVariableAssetType(ticker, asset?.segment);
+
+      rows.push({
+        ticker,
+        name: asset?.name || ticker,
+        type: inferredType,
+        segment: asset?.segment || "Geral B3",
+        currentPrice:
+          asset?.currentPrice ?? tickerTrades[tickerTrades.length - 1]?.price ?? 0,
+        months,
+        startYearShares,
+        endYearShares: refCell.shares,
+        yearDeltaShares,
+        endYearAveragePrice: refCell.averagePrice,
+        endYearInvestedCost: refCell.investedCost,
+        totalDividendsYear,
+      });
+    }
+  }
+
+  const monthlyTotals = Array.from({ length: 12 }, (_, idx) => {
+    const m = idx + 1;
+    const ym = `${yearPrefix}-${String(m).padStart(2, "0")}`;
+    const isFuture =
+      rows.length > 0 ? rows.every((r) => r.months[idx].isFuture) : ym > currentYm;
+    const totalShares =
+      Math.round(rows.reduce((s, r) => s + r.months[idx].shares, 0) * 1e6) / 1e6;
+    const deltaShares =
+      Math.round(rows.reduce((s, r) => s + r.months[idx].deltaShares, 0) * 1e6) / 1e6;
+    const totalInvestedCost = Number(
+      rows.reduce((s, r) => s + r.months[idx].investedCost, 0).toFixed(2),
+    );
+    const totalDividends = Number(
+      rows.reduce((s, r) => s + r.months[idx].dividendReceived, 0).toFixed(2),
+    );
+
+    return {
+      month: m,
+      ym,
+      label: MONTHS_SHORT[idx] || String(m),
+      fullLabel: MONTHS_FULL[idx] || String(m),
+      isFuture,
+      totalShares,
+      deltaShares,
+      totalInvestedCost,
+      totalDividends,
+    };
+  });
+
+  let latestActiveMonthIndex = -1;
+  for (let idx = monthlyTotals.length - 1; idx >= 0; idx--) {
+    if (!monthlyTotals[idx].isFuture) {
+      latestActiveMonthIndex = idx;
+      break;
+    }
+  }
+
+  const grandTotalDividendsYear = Number(
+    rows.reduce((s, r) => s + r.totalDividendsYear, 0).toFixed(2),
+  );
+
+  return {
+    year,
+    rows,
+    monthlyTotals,
+    grandTotalDividendsYear,
+    latestActiveMonthIndex,
+  };
 }
 
 
